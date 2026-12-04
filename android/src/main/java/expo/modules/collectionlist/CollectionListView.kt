@@ -14,8 +14,6 @@ import com.facebook.react.bridge.ReactContext
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.uimanager.PixelUtil
 import com.facebook.react.uimanager.UIManagerHelper
-import com.facebook.react.uimanager.common.UIManagerType
-import com.facebook.react.uimanager.events.BatchEventDispatchedListener
 import com.facebook.react.uimanager.events.Event
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
@@ -77,8 +75,8 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   // Applies updates in the frame that requested them, before it draws.
   private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
-    // An update can mount items synchronously, and those items change the heights again. Apply
-    // those changes too, so that the frame draws the items at their real heights.
+    // An update can change the heights of cells again (for example, when cells mount during the
+    // update). Apply those changes too, so that the frame draws the items at their real heights.
     var passes = 0
     while (hasPendingUpdates() && passes < MAX_UPDATE_PASSES) {
       applyUpdates()
@@ -427,10 +425,6 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val surfaceId = UIManagerHelper.getSurfaceId(this)
     UIManagerHelper.getEventDispatcher(reactContext)
       ?.dispatchEvent(SyncRenderRangeChangeEvent(surfaceId, id, range.first, range.last))
-    // A synchronous event only requests an event beat. React Native runs that beat in the next
-    // `TIMERS_EVENTS` frame callback, which is one or more frames later. Run it now, so that React
-    // renders and mounts the items on the UI thread before this frame draws.
-    eventBeatListener(reactContext)?.onBatchEventDispatched()
   }
 
   // MARK: - Commands
@@ -533,32 +527,6 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 }
 
 private const val MAX_UPDATE_PASSES = 3
-
-private var cachedEventBeatListener: BatchEventDispatchedListener? = null
-private var cachedEventBeatUIManager: Any? = null
-
-/**
- * Returns the listener that ticks React Native's event beats (`EventBeatManager`), which
- * `FabricUIManager` keeps in a private field. Returns null if it is not available, and then
- * synchronous requests render when React Native runs the beat.
- */
-private fun eventBeatListener(reactContext: ReactContext): BatchEventDispatchedListener? {
-  val uiManager = UIManagerHelper.getUIManager(reactContext, UIManagerType.FABRIC) ?: return null
-  if (cachedEventBeatUIManager === uiManager) {
-    return cachedEventBeatListener
-  }
-  cachedEventBeatUIManager = uiManager
-  cachedEventBeatListener =
-    try {
-      uiManager.javaClass.declaredFields
-        .firstOrNull { BatchEventDispatchedListener::class.java.isAssignableFrom(it.type) }
-        ?.apply { isAccessible = true }
-        ?.get(uiManager) as? BatchEventDispatchedListener
-    } catch (e: Exception) {
-      null
-    }
-  return cachedEventBeatListener
-}
 
 /**
  * The synchronous render range request. React Native dispatches a synchronous event with a discrete
