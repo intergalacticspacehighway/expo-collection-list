@@ -54,11 +54,14 @@ type NativeListMethods = {
 
 type NativeCellProps = ViewProps & { index: number };
 
-// Only iOS has the native views. Other platforms render a `FlatList`.
-const NativeList: React.ComponentType<NativeListProps> | null =
-  Platform.OS === 'ios' ? requireNativeView('ExpoCollectionList') : null;
-const NativeCell: React.ComponentType<NativeCellProps> | null =
-  Platform.OS === 'ios' ? requireNativeView('ExpoCollectionListCell') : null;
+// iOS and Android have the native views. Other platforms render a `FlatList`.
+const hasNativeList = Platform.OS === 'ios' || Platform.OS === 'android';
+const NativeList: React.ComponentType<NativeListProps> | null = hasNativeList
+  ? requireNativeView('ExpoCollectionList')
+  : null;
+const NativeCell: React.ComponentType<NativeCellProps> | null = hasNativeList
+  ? requireNativeView('ExpoCollectionListCell')
+  : null;
 
 /**
  * Merges a range that native needs synchronously into the rendered range.
@@ -108,7 +111,7 @@ const CollectionListItem = memo(function CollectionListItem({
 });
 
 /**
- * A vertical list backed by `UICollectionView` on iOS.
+ * A vertical list backed by `UICollectionView` on iOS and `RecyclerView` on Android.
  *
  * Native owns scrolling and item positions. JavaScript renders only the items
  * that native requests:
@@ -120,7 +123,7 @@ const CollectionListItem = memo(function CollectionListItem({
  * - Items in the prerender rect are requested asynchronously and rendered in a
  *   transition, so they do not block scrolling.
  *
- * On other platforms, this renders a `FlatList`.
+ * On web, this renders a `FlatList`.
  */
 export default function CollectionList<T>({
   data,

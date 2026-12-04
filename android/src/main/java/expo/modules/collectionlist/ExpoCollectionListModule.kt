@@ -1,0 +1,69 @@
+// Copyright (c) intergalacticspacehighway. MIT license.
+
+package expo.modules.collectionlist
+
+import expo.modules.kotlin.functions.Queues
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+
+class ExpoCollectionListModule : Module() {
+  override fun definition() = ModuleDefinition {
+    Name("ExpoCollectionList")
+
+    View(CollectionListView::class) {
+      Events("onRenderRangeChange")
+
+      Prop("itemCount") { view: CollectionListView, itemCount: Int ->
+        view.setItemCount(itemCount)
+      }
+
+      Prop("estimatedItemSize") { view: CollectionListView, size: Double? ->
+        view.setEstimatedItemSize((size ?: 50.0).toFloat())
+      }
+
+      Prop("prerenderRatio") { view: CollectionListView, ratio: Double? ->
+        view.setPrerenderRatio((ratio ?: 1.0).toFloat())
+      }
+
+      Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->
+        view.setShowsVerticalScrollIndicator(shows ?: true)
+      }
+
+      AsyncFunction("scrollToIndex") { view: CollectionListView, index: Int, animated: Boolean ->
+        view.scrollToIndex(index, animated)
+      }.runOnQueue(Queues.MAIN)
+
+      // The list hosts each item view in the RecyclerView item for its index, not as a direct
+      // child, so it keeps the React children itself.
+      GroupView<CollectionListView> {
+        AddChildView { parent, child: CollectionListCellView, index ->
+          parent.addCell(child, index)
+        }
+        GetChildCount { parent ->
+          parent.cellCount
+        }
+        GetChildViewAt { parent, index ->
+          parent.cellAt(index)
+        }
+        RemoveChildView { parent, child: CollectionListCellView ->
+          parent.removeCell(child)
+        }
+        RemoveChildViewAt { parent, index ->
+          parent.removeCellAt(index)
+        }
+      }
+    }
+  }
+}
+
+class ExpoCollectionListCellModule : Module() {
+  override fun definition() = ModuleDefinition {
+    Name("ExpoCollectionListCell")
+
+    View(CollectionListCellView::class) {
+      Prop("index") { view: CollectionListCellView, index: Int ->
+        view.setItemIndex(index)
+      }
+    }
+  }
+}

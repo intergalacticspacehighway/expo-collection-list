@@ -1,6 +1,12 @@
 {
-  "platforms": ["apple"],
+  "platforms": ["apple", "android"],
   "apple": {
     "modules": ["ExpoCollectionListModule", "ExpoCollectionListCellModule"]
+  },
+  "android": {
+    "modules": [
+      "expo.modules.collectionlist.ExpoCollectionListModule",
+      "expo.modules.collectionlist.ExpoCollectionListCellModule"
+    ]
   }
 }
