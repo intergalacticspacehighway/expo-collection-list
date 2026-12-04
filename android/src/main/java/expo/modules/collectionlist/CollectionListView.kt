@@ -438,6 +438,27 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     // runs would make it jump.
     scrollTargetIndex = if (animated) -1 else target
     if (animated) {
+      recyclerView.stopScroll()
+      // A smooth scroll moves at a fixed speed and lays out every item that it passes, so a far
+      // target takes a long time. Jump without animation to about one screen from the target, and
+      // animate only the rest.
+      val first = layoutManager.findFirstVisibleItemPosition()
+      val last = layoutManager.findLastVisibleItemPosition()
+      if (first != RecyclerView.NO_POSITION && last != RecyclerView.NO_POSITION) {
+        val screen = last - first + 1
+        val start =
+          when {
+            target > last + screen -> target - screen
+            target < first - screen -> target + screen
+            else -> -1
+          }
+        if (start >= 0) {
+          layoutManager.scrollToPositionWithOffset(start, 0)
+          if (width > 0 && height > 0) {
+            measureAndLayout()
+          }
+        }
+      }
       val scroller = object : LinearSmoothScroller(context) {
         override fun getVerticalSnapPreference(): Int = SNAP_TO_START
       }

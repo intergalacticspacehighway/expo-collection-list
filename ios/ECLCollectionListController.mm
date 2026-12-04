@@ -248,6 +248,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // until it is measured, so the list scrolls to it again after each layout
   // update until the user scrolls.
   NSInteger _scrollTargetIndex;
+  // Item that an animated `scrollToIndex` scrolls to, or -1. When the
+  // animation ends, it becomes the scroll target.
+  NSInteger _animatedTargetIndex;
 }
 
 - (instancetype)initWithHostView:(UIView *)hostView
@@ -302,6 +305,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _lastSyncRequest = kEmptyRange;
   _lastAsyncRequest = kEmptyRange;
   _scrollTargetIndex = -1;
+  _animatedTargetIndex = -1;
 }
 
 #pragma mark - Props
@@ -323,6 +327,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // heights are recorded again in the next layout update.
   _needsRemapCells = YES;
   _scrollTargetIndex = -1;
+  _animatedTargetIndex = -1;
   [self _setNeedsLayoutUpdate];
 }
 
@@ -489,6 +494,20 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _topsDirtyFrom = NSIntegerMax;
 }
 
+/*
+ * Only the layout update applies height changes to `_tops`, because it moves
+ * the content offset by the same amount in the same step. Everything else reads
+ * the positions as they are, so that content does not move before the update
+ * (for example, when hosting a cell asks the layout for positions). The
+ * positions are built here only the first time.
+ */
+- (void)_ensureTops
+{
+  if (_tops.size() <= 1) {
+    [self _updateTopsIfNeeded];
+  }
+}
+
 #pragma mark - ECLCollectionListLayoutSource
 
 - (NSInteger)layoutItemCount
@@ -498,25 +517,26 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 
 - (CGFloat)layoutTopOfItemAtIndex:(NSInteger)index
 {
-  [self _updateTopsIfNeeded];
-  return _tops[std::clamp<NSInteger>(index, 0, _itemCount)];
+  [self _ensureTops];
+  return _tops[std::clamp<NSInteger>(index, 0, (NSInteger)_tops.size() - 1)];
 }
 
 - (CGFloat)layoutContentHeight
 {
-  [self _updateTopsIfNeeded];
-  return _tops[_itemCount];
+  [self _ensureTops];
+  return _tops.back();
 }
 
 - (NSInteger)layoutIndexOfItemAtOffset:(CGFloat)offset
 {
-  [self _updateTopsIfNeeded];
-  if (_itemCount == 0) {
+  [self _ensureTops];
+  NSInteger count = (NSInteger)_tops.size() - 1;
+  if (count <= 0) {
     return 0;
   }
   // The first item whose bottom is below `offset`.
   auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offset);
-  return std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, _itemCount - 1);
+  return std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, count - 1);
 }
 
 - (NSInteger)_indexOfLastItemAboveOffset:(CGFloat)offset
@@ -732,6 +752,30 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
 {
   _scrollTargetIndex = -1;
+  _animatedTargetIndex = -1;
+}
+
+- (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView
+{
+  _scrollTargetIndex = -1;
+  _animatedTargetIndex = -1;
+  return YES;
+}
+
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView
+{
+  if (_animatedTargetIndex < 0) {
+    return;
+  }
+  // Item heights that were measured during the animation moved the target.
+  // Go to its position now, and keep it there as heights change, as a scroll
+  // without animation does.
+  _scrollTargetIndex = _animatedTargetIndex;
+  _animatedTargetIndex = -1;
+  CGFloat offset = [self _contentOffsetForItemAtIndex:_scrollTargetIndex];
+  if (std::fabs(offset - scrollView.contentOffset.y) > 0.5) {
+    scrollView.contentOffset = CGPointMake(0, offset);
+  }
 }
 
 #pragma mark - Commands
@@ -742,10 +786,34 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     return;
   }
   index = std::clamp<NSInteger>(index, 0, _itemCount - 1);
-  // An animated scroll goes to the estimated position only. Moving the
-  // target while the animation runs would make it jump.
-  _scrollTargetIndex = animated ? -1 : index;
-  [_collectionView setContentOffset:CGPointMake(0, [self _contentOffsetForItemAtIndex:index]) animated:animated];
+  if (!animated) {
+    _scrollTargetIndex = index;
+    _animatedTargetIndex = -1;
+    [_collectionView setContentOffset:CGPointMake(0, [self _contentOffsetForItemAtIndex:index]) animated:NO];
+    return;
+  }
+
+  // The animation goes to the estimated position of the item. The position
+  // can change while the animation runs, so the list goes to the item again
+  // when the animation ends (see `scrollViewDidEndScrollingAnimation:`).
+  _scrollTargetIndex = -1;
+  _animatedTargetIndex = index;
+  CGFloat target = [self _contentOffsetForItemAtIndex:index];
+  CGFloat offset = _collectionView.contentOffset.y;
+  CGFloat height = _collectionView.bounds.size.height;
+  if (std::fabs(target - offset) <= 0.5) {
+    // There is no animation, so the animation does not end.
+    _scrollTargetIndex = index;
+    _animatedTargetIndex = -1;
+    return;
+  }
+  // A long animation passes many items that are not rendered. Jump without
+  // animation to one screen from the target, and animate only that screen.
+  if (height > 0 && std::fabs(target - offset) > 2 * height) {
+    CGFloat start = target > offset ? target - height : target + height;
+    [_collectionView setContentOffset:CGPointMake(0, std::max<CGFloat>(0, start)) animated:NO];
+  }
+  [_collectionView setContentOffset:CGPointMake(0, target) animated:YES];
 }
 
 @end

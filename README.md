@@ -4,14 +4,13 @@ A vertical list for Expo and React Native, backed by `UICollectionView` on iOS a
 
 - Items can be any React Native views, with any height. You do not give item heights.
 - iOS and Android. On web, `CollectionList` renders a `FlatList` with the same props.
-- Needs the New Architecture (Fabric).
 
 ## Requirements
 
 | | Version |
 | --- | --- |
 | Expo SDK | 58 or later |
-| React Native | 0.88 or later. 0.89 or later is better (see [Limitations](#limitations)). |
+| React Native | 0.88 or later. Use 0.89 or later for no blank items on iOS (see [Limitations](#limitations)). |
 | iOS | 16.4 or later |
 | Android | The minimum SDK of your React Native version |
 
@@ -89,7 +88,15 @@ export function Messages({ messages }: { messages: Message[] }) {
 
 ## Example app
 
-The [`example`](example) folder has a feed with 5,000 items. The items have text of different lengths, some images and a like button.
+The [`example`](example) folder has an Expo app with five lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
+
+| Example | What it tests |
+| --- | --- |
+| Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `scrollToIndex` to the end. |
+| Feed | 5,000 posts with text of different lengths, network images in 40% of the posts and a like button. |
+| Photos | 12,000 network photos in rows of three, with a header for each month. The list has one column, so each item is a row of photos. |
+| Contacts | 20,000 short rows with a `Switch`, and a header for each letter. Many items fit on the screen, so each frame needs more new items. |
+| Store | Horizontal carousels in list items, large banners and ranked app rows. |
 
 ```sh
 npm install            # in the repository root, builds the module
@@ -99,9 +106,11 @@ npx expo run:ios       # or: npx expo run:ios --configuration Release
 npx expo run:android   # or: npx expo run:android --variant release
 ```
 
+The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts` or `store`).
+
 ## Performance
 
-Each list was compared with a plain native list that shows the same feed: a plain UIKit `UICollectionView` on iOS, and a plain `RecyclerView` with Android views on Android. An in-app driver scrolled each list with 10 flings in 16 seconds, with no finger. In each fling, the speed starts at the peak and falls to 5% of it in 1.6 seconds. Each item has an avatar, text of different lengths, a colored box in place of an image in 40% of items, and a footer. All builds were Release builds.
+Each list was compared with a plain native list that shows the same feed: a plain UIKit `UICollectionView` on iOS, and a plain `RecyclerView` with Android views on Android. An in-app driver scrolled each list with 10 flings in 16 seconds, with no finger. In each fling, the speed starts at the peak and falls to 5% of it in 1.6 seconds. The feed is the Feed example in the [example app](#example-app): each item has an avatar, text of different lengths, media in 40% of items, and a footer. For the test, the media was a colored box in place of a network image, so that image loading did not change the results. All builds were Release builds.
 
 | Platform | Peak scroll speed | List | Dropped frames | Blank frames | Peak memory |
 | --- | --- | --- | --- | --- | --- |
@@ -119,18 +128,17 @@ Each list was compared with a plain native list that shows the same feed: a plai
 - **Blank frames:** frames in which an item on screen had no rendered content.
 - **Peak memory:** iOS: peak `phys_footprint`. Android: peak PSS. The two metrics are not the same, so compare a list only with the plain list on the same platform.
 - **Scroll speed:** these speeds are higher than a finger fling. The fastest fling on the Pixel 9a is about 8,000 dp/s. At 8,000 dp/s, CollectionList on Android had 0 dropped frames and 0 blank frames.
-- **Versions:** the iOS numbers are for the same design in a React Native core branch, not for this Expo module. That version also has a text layout cache in React Native's `RCTTextLayoutManager`, which this package does not include. The Android numbers are for this module with React Native 0.88.
+- **Versions:** the Android numbers are for this module, measured with the Feed example on React Native 0.88. The iOS numbers are for the same design in a React Native core branch, measured with the same feed in RNTester, not for this Expo module. That version also has a text layout cache in React Native's `RCTTextLayoutManager`, which this package does not include.
 
 Measure your own items on a real device.
 
 ## Limitations
 
 - **iOS and Android only.** Web renders a `FlatList`.
-- **React Native 0.88 on iOS:** a sync request that comes from scrolling renders in the same frame. A request that comes from a layout change (for example, a change in the list's size) can render one frame late. React Native 0.89 renders both in the same frame.
+- **iOS on React Native 0.88:** when a new item changes the layout, the list can ask for more items during layout. React Native 0.88 renders that request one frame late, so very fast flings can show blank items. React Native 0.89 fixes this.
 - **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
 - **Items outside the rendered range unmount**, as in `FlatList`. State inside an item is lost when the item scrolls far away. Keep that state outside the item.
 - **Not tested yet:** horizontal lists, sections, sticky headers, `TextInput` in items, nested scroll views, and inverted lists. These are not supported.
-- Each child of the native list must be a list cell. Use `CollectionList`; do not render the native views yourself.
 
 ## License
 
