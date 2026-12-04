@@ -1,0 +1,751 @@
+// Copyright (c) intergalacticspacehighway. MIT license.
+
+#import "ECLCollectionListController.h"
+
+#import <ExpoModulesCore/ExpoFabricViewObjC.h>
+#import <jsi/jsi.h>
+#import <react/renderer/core/EventEmitter.h>
+
+#import <algorithm>
+#import <cmath>
+#import <map>
+#import <vector>
+
+using namespace facebook;
+
+static NSString *const ECLReuseIdentifier = @"ECLCollectionListHostCell";
+
+// The mean measured height replaces the estimate only after it moves by more
+// than this, so that each measurement does not move every unmeasured item.
+static const CGFloat ECLEstimateTolerance = 0.5;
+
+namespace {
+
+struct IndexRange {
+  NSInteger first{0};
+  NSInteger last{-1};
+
+  bool isEmpty() const
+  {
+    return last < first;
+  }
+
+  NSInteger size() const
+  {
+    return isEmpty() ? 0 : last - first + 1;
+  }
+
+  bool contains(const IndexRange &other) const
+  {
+    return other.isEmpty() || (!isEmpty() && first <= other.first && last >= other.last);
+  }
+
+  bool operator==(const IndexRange &other) const
+  {
+    return first == other.first && last == other.last;
+  }
+};
+
+const IndexRange kEmptyRange{};
+
+} // namespace
+
+#pragma mark - Events
+
+/*
+ * Event dispatch through the event emitter of the Expo Fabric view.
+ */
+@interface ExpoFabricViewObjC (ECLCollectionList)
+- (BOOL)ecl_hasEventEmitter;
+- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first last:(int)last;
+@end
+
+@implementation ExpoFabricViewObjC (ECLCollectionList)
+
+- (BOOL)ecl_hasEventEmitter
+{
+  return _eventEmitter != nullptr;
+}
+
+- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first last:(int)last
+{
+  if (!_eventEmitter) {
+    return;
+  }
+  const react::EventEmitter &emitter = *_eventEmitter;
+  // A discrete event renders in React's sync lane, and `experimental_flushSync`
+  // asks the event beat to run it on the main thread before the frame commits.
+  emitter.experimental_flushSync([&emitter, first, last]() {
+    emitter.dispatchEvent(
+        "renderRangeChange",
+        [first, last](jsi::Runtime &runtime) {
+          auto payload = jsi::Object(runtime);
+          payload.setProperty(runtime, "first", first);
+          payload.setProperty(runtime, "last", last);
+          payload.setProperty(runtime, "sync", true);
+          return payload;
+        },
+        react::RawEvent::Category::Discrete);
+  });
+}
+
+@end
+
+#pragma mark - Layout
+
+@protocol ECLCollectionListLayoutSource <NSObject>
+- (NSInteger)layoutItemCount;
+- (CGFloat)layoutTopOfItemAtIndex:(NSInteger)index;
+- (CGFloat)layoutContentHeight;
+- (NSInteger)layoutIndexOfItemAtOffset:(CGFloat)offset;
+@end
+
+/*
+ * A single column layout. It reads item positions from the list, which keeps
+ * them as prefix sums of item heights.
+ */
+@interface ECLCollectionListLayout : UICollectionViewLayout
+@property (nonatomic, weak) id<ECLCollectionListLayoutSource> source;
+@end
+
+@implementation ECLCollectionListLayout
+
+- (CGSize)collectionViewContentSize
+{
+  return CGSizeMake(self.collectionView.bounds.size.width, [_source layoutContentHeight]);
+}
+
+- (UICollectionViewLayoutAttributes *)_attributesForItemAtIndex:(NSInteger)index width:(CGFloat)width
+{
+  UICollectionViewLayoutAttributes *attributes = [UICollectionViewLayoutAttributes
+      layoutAttributesForCellWithIndexPath:[NSIndexPath indexPathForItem:index inSection:0]];
+  CGFloat top = [_source layoutTopOfItemAtIndex:index];
+  CGFloat bottom = [_source layoutTopOfItemAtIndex:index + 1];
+  attributes.frame = CGRectMake(0, top, width, std::max<CGFloat>(0, bottom - top));
+  return attributes;
+}
+
+- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect
+{
+  NSInteger count = [_source layoutItemCount];
+  if (count == 0) {
+    return @[];
+  }
+  CGFloat width = self.collectionView.bounds.size.width;
+  CGFloat maxY = CGRectGetMaxY(rect);
+  NSMutableArray<UICollectionViewLayoutAttributes *> *result = [NSMutableArray new];
+  for (NSInteger index = [_source layoutIndexOfItemAtOffset:CGRectGetMinY(rect)]; index < count; index++) {
+    if ([_source layoutTopOfItemAtIndex:index] >= maxY) {
+      break;
+    }
+    [result addObject:[self _attributesForItemAtIndex:index width:width]];
+  }
+  return result;
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath
+{
+  if (indexPath.item < 0 || indexPath.item >= [_source layoutItemCount]) {
+    return nil;
+  }
+  return [self _attributesForItemAtIndex:indexPath.item width:self.collectionView.bounds.size.width];
+}
+
+- (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds
+{
+  return newBounds.size.width != self.collectionView.bounds.size.width;
+}
+
+@end
+
+#pragma mark - Host cell
+
+/*
+ * A `UICollectionViewCell` that hosts the view of one rendered item. A cell
+ * that is reused for another index hosts that item's view instead, if it is
+ * rendered, and is empty until it is.
+ */
+@interface ECLCollectionListHostCell : UICollectionViewCell
+- (void)hostItemView:(nullable UIView *)itemView;
+@end
+
+@implementation ECLCollectionListHostCell {
+  __weak UIView *_itemView;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+  if ((self = [super initWithFrame:frame]) != nil) {
+    self.clipsToBounds = NO;
+    self.contentView.clipsToBounds = NO;
+  }
+  return self;
+}
+
+- (void)hostItemView:(nullable UIView *)itemView
+{
+  if (_itemView == itemView && itemView.superview == self.contentView) {
+    return;
+  }
+  if (_itemView != nil && _itemView.superview == self.contentView) {
+    [_itemView removeFromSuperview];
+  }
+  _itemView = itemView;
+  if (itemView != nil) {
+    // This also removes the view from the cell that hosted it before.
+    [self.contentView addSubview:itemView];
+  }
+}
+
+@end
+
+#pragma mark - Controller
+
+typedef UIView<ECLCollectionListCell> ECLCell;
+
+@interface ECLCollectionListController () <
+    UICollectionViewDataSource,
+    UICollectionViewDelegate,
+    ECLCollectionListLayoutSource>
+@end
+
+@implementation ECLCollectionListController {
+  __weak ExpoFabricViewObjC *_hostView;
+  ECLCollectionListLayout *_layout;
+
+  NSInteger _itemCount;
+  CGFloat _estimatedItemSize;
+  CGFloat _prerenderRatio;
+
+  // Measured height of each item, or a negative value if it is not measured.
+  std::vector<CGFloat> _heights;
+  // `_tops[i]` is the top of item `i`; `_tops[_itemCount]` is the content height.
+  std::vector<CGFloat> _tops;
+  // First index of `_tops` that is out of date, or `NSIntegerMax`.
+  NSInteger _topsDirtyFrom;
+  CGFloat _measuredSum;
+  NSInteger _measuredCount;
+  // The height used for items that are not measured.
+  CGFloat _appliedEstimate;
+
+  // Mounted cells by item index.
+  std::map<NSInteger, __strong ECLCell *> _cellsByIndex;
+  NSMutableSet<ECLCell *> *_mountedCells;
+  // Cells whose height changed since the last layout update.
+  NSMutableSet<ECLCell *> *_resizedCells;
+  BOOL _needsReloadData;
+  BOOL _needsRemapCells;
+  BOOL _needsLayoutUpdate;
+  CGFloat _lastWidth;
+
+  // Last range requests. A request is not sent again until the mounted cells
+  // change, so that a request JavaScript does not fulfill does not repeat
+  // every frame.
+  IndexRange _lastSyncRequest;
+  IndexRange _lastAsyncRequest;
+
+  // Item that `scrollToIndex` scrolled to, or -1. Its position is an estimate
+  // until it is measured, so the list scrolls to it again after each layout
+  // update until the user scrolls.
+  NSInteger _scrollTargetIndex;
+}
+
+- (instancetype)initWithHostView:(UIView *)hostView
+{
+  if ((self = [super init]) != nil) {
+    NSAssert(
+        [hostView isKindOfClass:[ExpoFabricViewObjC class]],
+        @"ECLCollectionListController needs an Expo Fabric view (the New Architecture).");
+    _hostView = (ExpoFabricViewObjC *)hostView;
+
+    _layout = [ECLCollectionListLayout new];
+    _layout.source = self;
+
+    _collectionView = [[UICollectionView alloc] initWithFrame:hostView.bounds collectionViewLayout:_layout];
+    _collectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _collectionView.backgroundColor = [UIColor clearColor];
+    _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _collectionView.delaysContentTouches = NO;
+    // The prerender rect replaces cell prefetching: JavaScript renders items
+    // ahead of time, and native only hosts them.
+    _collectionView.prefetchingEnabled = NO;
+    _collectionView.dataSource = self;
+    _collectionView.delegate = self;
+    [_collectionView registerClass:[ECLCollectionListHostCell class] forCellWithReuseIdentifier:ECLReuseIdentifier];
+    [hostView addSubview:_collectionView];
+
+    _mountedCells = [NSMutableSet new];
+    _resizedCells = [NSMutableSet new];
+    _estimatedItemSize = 50;
+    _prerenderRatio = 1;
+    [self _resetState];
+  }
+  return self;
+}
+
+- (void)_resetState
+{
+  _itemCount = 0;
+  _heights.clear();
+  _tops.assign(1, 0);
+  _topsDirtyFrom = NSIntegerMax;
+  _measuredSum = 0;
+  _measuredCount = 0;
+  _appliedEstimate = _estimatedItemSize;
+  _cellsByIndex.clear();
+  [_mountedCells removeAllObjects];
+  [_resizedCells removeAllObjects];
+  _needsReloadData = NO;
+  _needsRemapCells = NO;
+  _needsLayoutUpdate = NO;
+  _lastWidth = 0;
+  _lastSyncRequest = kEmptyRange;
+  _lastAsyncRequest = kEmptyRange;
+  _scrollTargetIndex = -1;
+}
+
+#pragma mark - Props
+
+- (void)setItemCount:(NSInteger)itemCount
+{
+  itemCount = std::max<NSInteger>(0, itemCount);
+  if (itemCount == _itemCount) {
+    return;
+  }
+  for (NSInteger index = itemCount; index < _itemCount; index++) {
+    [self _setMeasuredHeight:-1 atIndex:index];
+  }
+  _itemCount = itemCount;
+  _heights.resize(itemCount, -1);
+  [self _invalidateTopsFromIndex:0];
+  _needsReloadData = YES;
+  // Cells can mount before the list receives the new item count, so their
+  // heights are recorded again in the next layout update.
+  _needsRemapCells = YES;
+  _scrollTargetIndex = -1;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)setEstimatedItemSize:(CGFloat)estimatedItemSize
+{
+  if (estimatedItemSize > 0 && estimatedItemSize != _estimatedItemSize) {
+    _estimatedItemSize = estimatedItemSize;
+    [self _invalidateTopsFromIndex:0];
+    [self _setNeedsLayoutUpdate];
+  }
+}
+
+- (void)setPrerenderRatio:(CGFloat)prerenderRatio
+{
+  _prerenderRatio = std::max<CGFloat>(0, prerenderRatio);
+}
+
+- (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
+{
+  _collectionView.showsVerticalScrollIndicator = showsVerticalScrollIndicator;
+}
+
+#pragma mark - Cells
+
+- (void)mountCell:(ECLCell *)cell
+{
+  [_mountedCells addObject:cell];
+  [self _mapCell:cell];
+  [self _cellsDidChange];
+}
+
+- (void)unmountCell:(ECLCell *)cell
+{
+  auto it = _cellsByIndex.find(cell.itemIndex);
+  if (it != _cellsByIndex.end() && it->second == cell) {
+    _cellsByIndex.erase(it);
+  }
+  [_mountedCells removeObject:cell];
+  [_resizedCells removeObject:cell];
+  [cell removeFromSuperview];
+  [self _cellsDidChange];
+}
+
+- (void)cellDidChangeIndex:(ECLCell *)cell
+{
+  // Indices can move in any order within a transaction (for example, when an
+  // item is inserted above the others). Map them again in the layout update.
+  _needsRemapCells = YES;
+  _needsReloadData = YES;
+  [self _cellsDidChange];
+}
+
+- (void)cellDidChangeHeight:(ECLCell *)cell
+{
+  // Expo applies props after layout, so the index of the cell can still
+  // change in this transaction. The height is recorded in the layout update.
+  [_resizedCells addObject:cell];
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)_mapCell:(ECLCell *)cell
+{
+  NSInteger index = cell.itemIndex;
+  if (index < 0) {
+    return;
+  }
+  _cellsByIndex[index] = cell;
+  if (index < _itemCount) {
+    [self _setMeasuredHeight:cell.bounds.size.height atIndex:index];
+    [self _hostCellIfVisible:cell];
+  }
+}
+
+- (void)_remapCellsIfNeeded
+{
+  if (!_needsRemapCells) {
+    return;
+  }
+  _needsRemapCells = NO;
+  _cellsByIndex.clear();
+  for (ECLCell *cell in _mountedCells) {
+    [self _mapCell:cell];
+  }
+}
+
+- (void)_recordResizedCells
+{
+  for (ECLCell *cell in _resizedCells) {
+    auto it = _cellsByIndex.find(cell.itemIndex);
+    if (it != _cellsByIndex.end() && it->second == cell) {
+      [self _setMeasuredHeight:cell.bounds.size.height atIndex:cell.itemIndex];
+    }
+  }
+  [_resizedCells removeAllObjects];
+}
+
+- (void)_hostCellIfVisible:(ECLCell *)cell
+{
+  auto hostCell = (ECLCollectionListHostCell *)[_collectionView
+      cellForItemAtIndexPath:[NSIndexPath indexPathForItem:cell.itemIndex inSection:0]];
+  [hostCell hostItemView:cell];
+}
+
+- (void)_cellsDidChange
+{
+  _lastSyncRequest = kEmptyRange;
+  _lastAsyncRequest = kEmptyRange;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)_setNeedsLayoutUpdate
+{
+  _needsLayoutUpdate = YES;
+  // Mounting ends before Core Animation lays out the frame, so the update is
+  // applied in the same frame.
+  [_hostView setNeedsLayout];
+}
+
+#pragma mark - Heights
+
+- (void)_setMeasuredHeight:(CGFloat)height atIndex:(NSInteger)index
+{
+  if (index < 0 || index >= (NSInteger)_heights.size()) {
+    return;
+  }
+  CGFloat oldHeight = _heights[index];
+  if (oldHeight == height) {
+    return;
+  }
+  if (oldHeight >= 0) {
+    _measuredSum -= oldHeight;
+    _measuredCount--;
+  }
+  if (height >= 0) {
+    _measuredSum += height;
+    _measuredCount++;
+  }
+  _heights[index] = height;
+  [self _invalidateTopsFromIndex:index];
+}
+
+- (void)_invalidateTopsFromIndex:(NSInteger)index
+{
+  _topsDirtyFrom = std::min(_topsDirtyFrom, index);
+}
+
+- (void)_updateTopsIfNeeded
+{
+  CGFloat estimate = _measuredCount > 0 ? _measuredSum / _measuredCount : _estimatedItemSize;
+  if (std::abs(estimate - _appliedEstimate) > ECLEstimateTolerance) {
+    _appliedEstimate = estimate;
+    _topsDirtyFrom = 0;
+  }
+  if (_topsDirtyFrom == NSIntegerMax) {
+    return;
+  }
+  NSInteger from = std::min<NSInteger>(_topsDirtyFrom, std::min<NSInteger>(_itemCount, (NSInteger)_tops.size() - 1));
+  _tops.resize(_itemCount + 1);
+  _tops[0] = 0;
+  for (NSInteger index = from; index < _itemCount; index++) {
+    CGFloat height = _heights[index];
+    _tops[index + 1] = _tops[index] + (height >= 0 ? height : _appliedEstimate);
+  }
+  _topsDirtyFrom = NSIntegerMax;
+}
+
+#pragma mark - ECLCollectionListLayoutSource
+
+- (NSInteger)layoutItemCount
+{
+  return _itemCount;
+}
+
+- (CGFloat)layoutTopOfItemAtIndex:(NSInteger)index
+{
+  [self _updateTopsIfNeeded];
+  return _tops[std::clamp<NSInteger>(index, 0, _itemCount)];
+}
+
+- (CGFloat)layoutContentHeight
+{
+  [self _updateTopsIfNeeded];
+  return _tops[_itemCount];
+}
+
+- (NSInteger)layoutIndexOfItemAtOffset:(CGFloat)offset
+{
+  [self _updateTopsIfNeeded];
+  if (_itemCount == 0) {
+    return 0;
+  }
+  // The first item whose bottom is below `offset`.
+  auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offset);
+  return std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, _itemCount - 1);
+}
+
+- (NSInteger)_indexOfLastItemAboveOffset:(CGFloat)offset
+{
+  NSInteger index = [self layoutIndexOfItemAtOffset:offset];
+  while (index > 0 && _tops[index] >= offset) {
+    index--;
+  }
+  return index;
+}
+
+#pragma mark - Host view
+
+- (void)hostDidLayoutSubviews
+{
+  CGFloat width = _hostView.bounds.size.width;
+  if (width != _lastWidth) {
+    _lastWidth = width;
+    // Mounted items measure again at the new width. Other measurements are
+    // out of date.
+    for (NSInteger index = 0; index < _itemCount; index++) {
+      if (_cellsByIndex.find(index) == _cellsByIndex.end()) {
+        [self _setMeasuredHeight:-1 atIndex:index];
+      }
+    }
+    _needsLayoutUpdate = YES;
+  }
+  [self _applyLayoutUpdateIfNeeded];
+  [self _updateRenderRange];
+}
+
+- (void)hostDidMoveToWindow
+{
+  if (_hostView.window == nil && _mountedCells.count == 0) {
+    // React Native can recycle the view for another list.
+    [self _resetState];
+    [_collectionView reloadData];
+    _collectionView.contentOffset = CGPointZero;
+    return;
+  }
+  [self _updateRenderRange];
+}
+
+/*
+ * Applies item height and index changes to the collection view.
+ *
+ * The first visible item keeps its position on screen: when items above it
+ * change height (or the estimate changes), the content offset moves by the same
+ * amount, so content does not jump while the list scrolls.
+ */
+- (void)_applyLayoutUpdateIfNeeded
+{
+  if (!_needsLayoutUpdate && !_needsReloadData && !_needsRemapCells && _resizedCells.count == 0) {
+    return;
+  }
+  _needsLayoutUpdate = NO;
+
+  [self _remapCellsIfNeeded];
+  [self _recordResizedCells];
+
+  // Find the anchor in the positions from before this update. `_tops` keeps
+  // them until `_updateTopsIfNeeded` runs.
+  CGFloat offsetY = _collectionView.contentOffset.y;
+  NSInteger oldItemCount = (NSInteger)_tops.size() - 1;
+  NSInteger anchorIndex = -1;
+  CGFloat anchorTop = 0;
+  if (offsetY > 0 && oldItemCount > 0 && _itemCount > 0) {
+    auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offsetY);
+    anchorIndex = std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, oldItemCount - 1);
+    anchorTop = _tops[anchorIndex];
+    if (anchorIndex >= _itemCount) {
+      anchorIndex = -1;
+    }
+  }
+
+  [self _updateTopsIfNeeded];
+  CGFloat delta = anchorIndex >= 0 ? _tops[anchorIndex] - anchorTop : 0;
+  if (_scrollTargetIndex >= 0) {
+    // The scroll target replaces the anchor.
+    delta = 0;
+  }
+
+  if (_needsReloadData) {
+    _needsReloadData = NO;
+    [_collectionView reloadData];
+    if (delta != 0) {
+      _collectionView.contentOffset = CGPointMake(_collectionView.contentOffset.x, offsetY + delta);
+    }
+  } else {
+    UICollectionViewLayoutInvalidationContext *context = [UICollectionViewLayoutInvalidationContext new];
+    context.contentOffsetAdjustment = CGPointMake(0, delta);
+    [_layout invalidateLayoutWithContext:context];
+  }
+
+  if (_scrollTargetIndex >= 0) {
+    _collectionView.contentOffset = CGPointMake(0, [self _contentOffsetForItemAtIndex:_scrollTargetIndex]);
+  }
+}
+
+- (CGFloat)_contentOffsetForItemAtIndex:(NSInteger)index
+{
+  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - _collectionView.bounds.size.height);
+  return std::min([self layoutTopOfItemAtIndex:index], maxOffset);
+}
+
+#pragma mark - Render range
+
+- (IndexRange)_rangeOfItemsFromOffset:(CGFloat)top toOffset:(CGFloat)bottom
+{
+  CGFloat contentHeight = [self layoutContentHeight];
+  top = std::clamp<CGFloat>(top, 0, contentHeight);
+  bottom = std::clamp<CGFloat>(bottom, top, contentHeight);
+  if (_itemCount == 0) {
+    return kEmptyRange;
+  }
+  return {[self layoutIndexOfItemAtOffset:top], [self _indexOfLastItemAboveOffset:bottom]};
+}
+
+- (IndexRange)_mountedRange
+{
+  if (_cellsByIndex.empty()) {
+    return kEmptyRange;
+  }
+  return {_cellsByIndex.begin()->first, _cellsByIndex.rbegin()->first};
+}
+
+- (BOOL)_isRangeMounted:(IndexRange)range
+{
+  for (NSInteger index = range.first; index <= range.last; index++) {
+    if (_cellsByIndex.find(index) == _cellsByIndex.end()) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
+/*
+ * Requests the items that the visible and prerender rects need.
+ *
+ * - If an item in the visible rect is not mounted, the request is synchronous:
+ *   JavaScript renders the visible items on the main thread before this frame
+ *   commits.
+ * - Otherwise, if less than half of the prerender distance is mounted, or far
+ *   more than the prerender rect is mounted, the request is asynchronous: it
+ *   asks for the whole prerender rect, which also unmounts items outside it.
+ */
+- (void)_updateRenderRange
+{
+  ExpoFabricViewObjC *hostView = _hostView;
+  if (_itemCount == 0 || hostView.window == nil || ![hostView ecl_hasEventEmitter]) {
+    return;
+  }
+  CGRect bounds = _collectionView.bounds;
+  CGFloat height = bounds.size.height;
+  if (height <= 0 || bounds.size.width <= 0) {
+    return;
+  }
+
+  CGFloat top = bounds.origin.y;
+  CGFloat bottom = top + height;
+  IndexRange visible = [self _rangeOfItemsFromOffset:top toOffset:bottom];
+
+  if (![self _isRangeMounted:visible]) {
+    // Include one more item on each side, so that a small scroll in the next
+    // frame does not need another synchronous request.
+    IndexRange request = {std::max<NSInteger>(0, visible.first - 1), std::min(_itemCount - 1, visible.last + 1)};
+    if (!(request == _lastSyncRequest)) {
+      _lastSyncRequest = request;
+      [hostView ecl_dispatchSyncRenderRangeChangeWithFirst:(int)request.first last:(int)request.last];
+    }
+    return;
+  }
+
+  CGFloat prerenderDistance = height * _prerenderRatio;
+  IndexRange prerender = [self _rangeOfItemsFromOffset:top - prerenderDistance toOffset:bottom + prerenderDistance];
+  IndexRange minimum = [self _rangeOfItemsFromOffset:top - prerenderDistance / 2
+                                            toOffset:bottom + prerenderDistance / 2];
+  IndexRange mounted = [self _mountedRange];
+
+  BOOL needsMore = !mounted.contains(minimum);
+  BOOL needsTrim = mounted.size() > 2 * prerender.size() + 4;
+  if ((needsMore || needsTrim) && !(prerender == _lastAsyncRequest)) {
+    _lastAsyncRequest = prerender;
+    [hostView dispatchEvent:@"onRenderRangeChange"
+                    payload:@{@"first" : @(prerender.first), @"last" : @(prerender.last), @"sync" : @NO}];
+  }
+}
+
+#pragma mark - UICollectionViewDataSource
+
+- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section
+{
+  return _itemCount;
+}
+
+- (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
+                  cellForItemAtIndexPath:(NSIndexPath *)indexPath
+{
+  auto hostCell = (ECLCollectionListHostCell *)[collectionView dequeueReusableCellWithReuseIdentifier:ECLReuseIdentifier
+                                                                                         forIndexPath:indexPath];
+  auto it = _cellsByIndex.find(indexPath.item);
+  [hostCell hostItemView:it != _cellsByIndex.end() ? it->second : nil];
+  return hostCell;
+}
+
+#pragma mark - UIScrollViewDelegate
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView
+{
+  [self _updateRenderRange];
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
+{
+  _scrollTargetIndex = -1;
+}
+
+#pragma mark - Commands
+
+- (void)scrollToIndex:(NSInteger)index animated:(BOOL)animated
+{
+  if (_itemCount == 0) {
+    return;
+  }
+  index = std::clamp<NSInteger>(index, 0, _itemCount - 1);
+  // An animated scroll goes to the estimated position only. Moving the
+  // target while the animation runs would make it jump.
+  _scrollTargetIndex = animated ? -1 : index;
+  [_collectionView setContentOffset:CGPointMake(0, [self _contentOffsetForItemAtIndex:index]) animated:animated];
+}
+
+@end

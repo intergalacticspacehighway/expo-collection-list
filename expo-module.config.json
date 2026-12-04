@@ -1,0 +1,6 @@
+{
+  "platforms": ["apple"],
+  "apple": {
+    "modules": ["ExpoCollectionListModule", "ExpoCollectionListCellModule"]
+  }
+}
