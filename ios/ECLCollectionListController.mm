@@ -199,6 +199,26 @@ const IndexRange kEmptyRange{};
 
 @end
 
+#pragma mark - Collection view
+
+/*
+ * A drag that starts on a control (for example, a single line `TextInput` or a
+ * `Switch`) scrolls the list, as in a React Native `ScrollView`. A plain
+ * `UICollectionView` does not cancel touches in a `UIControl`, so the drag
+ * would not scroll.
+ */
+@interface ECLCollectionView : UICollectionView
+@end
+
+@implementation ECLCollectionView
+
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view
+{
+  return YES;
+}
+
+@end
+
 #pragma mark - Controller
 
 typedef UIView<ECLCollectionListCell> ECLCell;
@@ -264,7 +284,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _layout = [ECLCollectionListLayout new];
     _layout.source = self;
 
-    _collectionView = [[UICollectionView alloc] initWithFrame:hostView.bounds collectionViewLayout:_layout];
+    _collectionView = [[ECLCollectionView alloc] initWithFrame:hostView.bounds collectionViewLayout:_layout];
     _collectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _collectionView.backgroundColor = [UIColor clearColor];
     _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;

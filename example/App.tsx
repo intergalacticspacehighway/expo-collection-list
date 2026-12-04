@@ -6,6 +6,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { ChatExample } from './examples/ChatExample';
 import { ContactsExample } from './examples/ContactsExample';
 import { FeedExample } from './examples/FeedExample';
+import { FormExample } from './examples/FormExample';
 import { PhotosExample } from './examples/PhotosExample';
 import { StoreExample } from './examples/StoreExample';
 
@@ -29,6 +30,11 @@ const EXAMPLES = {
     title: 'Contacts',
     description: '20,000 short rows with a switch, and a header for each letter.',
     Component: ContactsExample,
+  },
+  form: {
+    title: 'Form',
+    description: '500 text fields: single line, email, number, and multiline fields that grow.',
+    Component: FormExample,
   },
   store: {
     title: 'Store',

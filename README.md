@@ -88,7 +88,7 @@ export function Messages({ messages }: { messages: Message[] }) {
 
 ## Example app
 
-The [`example`](example) folder has an Expo app with five lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
+The [`example`](example) folder has an Expo app with six lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
 
 | Example | What it tests |
 | --- | --- |
@@ -96,6 +96,7 @@ The [`example`](example) folder has an Expo app with five lists. Each list is on
 | Feed | 5,000 posts with text of different lengths, network images in 40% of the posts and a like button. |
 | Photos | 12,000 network photos in rows of three, with a header for each month. The list has one column, so each item is a row of photos. |
 | Contacts | 20,000 short rows with a `Switch`, and a header for each letter. Many items fit on the screen, so each frame needs more new items. |
+| Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
 
 ```sh
@@ -106,7 +107,7 @@ npx expo run:ios       # or: npx expo run:ios --configuration Release
 npx expo run:android   # or: npx expo run:android --variant release
 ```
 
-The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts` or `store`).
+The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form` or `store`).
 
 ## Performance
 
@@ -138,7 +139,16 @@ Measure your own items on a real device.
 - **iOS on React Native 0.88:** when a new item changes the layout, the list can ask for more items during layout. React Native 0.88 renders that request one frame late, so very fast flings can show blank items. React Native 0.89 fixes this.
 - **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
 - **Items outside the rendered range unmount**, as in `FlatList`. State inside an item is lost when the item scrolls far away. Keep that state outside the item.
-- **Not tested yet:** horizontal lists, sections, sticky headers, `TextInput` in items, nested scroll views, and inverted lists. These are not supported.
+- **Measured positions of items are wrong.** React Native measures views from its own copy of the layout, in which every item is at the top of the list. Native code moves the items, and React Native does not know their real positions. So:
+  - `measure` and `measureInWindow` on a view in an item return a position near the top of the list, not the position on screen.
+  - `Pressable` and `TextInput` use these positions to decide if a touch is still on the view. A tap that moves a few points on an item that is not at the top of the list can be ignored. A tap that does not move works.
+  - A drag that starts on a `TextInput` while the keyboard is open can focus that `TextInput` when the drag ends.
+- **`TextInput` in items (tested on iOS only):**
+  - Typing works, and a multiline field that grows moves the items below it.
+  - Text that you keep outside the item stays after the item scrolls far away and comes back.
+  - The list does not move for the keyboard, so the keyboard can cover a focused field. Your app must make space for the keyboard.
+  - When a focused field scrolls far away, its item unmounts and the keyboard closes. The field does not get `onBlur`.
+- **Not tested yet:** horizontal lists, sections, sticky headers, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
 
 ## License
 
