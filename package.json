@@ -1,7 +1,7 @@
 {
   "name": "expo-collection-list",
   "version": "0.1.0",
-  "description": "A fast list for Expo and React Native, backed by UICollectionView, that never shows blank items",
+  "description": "A list for Expo and React Native, backed by UICollectionView on iOS and RecyclerView on Android, that does not show blank items",
   "main": "build/index.js",
   "types": "build/index.d.ts",
   "exports": {
