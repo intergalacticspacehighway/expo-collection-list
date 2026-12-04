@@ -101,37 +101,33 @@ npx expo run:android   # or: npx expo run:android --variant release
 
 ## Performance
 
-### iOS
+Each list was compared with a plain native list that shows the same feed: a plain UIKit `UICollectionView` on iOS, and a plain `RecyclerView` with Android views on Android. An in-app driver scrolled each list with 10 flings in 16 seconds, with no finger. In each fling, the speed starts at the peak and falls to 5% of it in 1.6 seconds. Each item has an avatar, text of different lengths, a colored box in place of an image in 40% of items, and a footer. All builds were Release builds.
 
-I measured the same design as part of a React Native core branch, on an iPhone 15 Pro Max at 120 Hz. The test compared it with a plain UIKit `UICollectionView` list that sets cell frames by hand. An in-app driver did 10 flings in 16 seconds, with no finger.
+| Platform | Peak scroll speed | List | Dropped frames | Blank frames | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| iOS | 30,000 pt/s | Plain UIKit | 0 | 0 | 24 MB |
+| iOS | 30,000 pt/s | CollectionList | 0 | 0 | 57 MB |
+| iOS | 60,000 pt/s | Plain UIKit | 0 | 0 | 25 MB |
+| iOS | 60,000 pt/s | CollectionList | 10 to 19 | 0 | 70 MB |
+| Android | 30,000 dp/s | Plain RecyclerView | 0 | 0 | 113 MB |
+| Android | 30,000 dp/s | CollectionList | 0 | 14 to 21 | 211 to 217 MB |
+| Android | 60,000 dp/s | Plain RecyclerView | 0 | 0 | 120 to 121 MB |
+| Android | 60,000 dp/s | CollectionList | 2 to 3 | 92 to 96 | 272 to 281 MB |
 
-| Peak scroll speed | List | Dropped frames | Blank frames | Peak memory |
-| --- | --- | --- | --- | --- |
-| 30,000 pt/s | Plain UIKit | 0 of 1,920 | 0 | 24 MB |
-| 30,000 pt/s | CollectionList | 0 of 1,920 | 0 | 57 MB |
-| 60,000 pt/s | Plain UIKit | 0 | 0 | 25 MB |
-| 60,000 pt/s | CollectionList | 10 to 19 | 0 | 70 MB |
+- **Devices:** iOS: iPhone 15 Pro Max at 120 Hz (about 1,920 frames in a run). Android: Pixel 9a at 60 Hz (about 960 frames in a run), because the display setting of the phone limits it to 60 Hz.
+- **Dropped frames:** vsyncs that the main thread missed while the list scrolled.
+- **Blank frames:** frames in which an item on screen had no rendered content.
+- **Peak memory:** iOS: peak `phys_footprint`. Android: peak PSS. The two metrics are not the same, so compare a list only with the plain list on the same platform.
+- **Scroll speed:** these speeds are higher than a finger fling. The fastest fling on the Pixel 9a is about 8,000 dp/s. At 8,000 dp/s, CollectionList on Android had 0 dropped frames and 0 blank frames.
+- **Versions:** the iOS numbers are for the same design in a React Native core branch, not for this Expo module. That version also has a text layout cache in React Native's `RCTTextLayoutManager`, which this package does not include. The Android numbers are for this module with React Native 0.88.
 
-These numbers are for the React Native core version, not for this Expo module. That version also has a text layout cache in React Native's `RCTTextLayoutManager`, which this package does not include. Measure your own items on a real device.
-
-### Android
-
-I measured this module with the example app (Release build, React Native 0.88) on a Pixel 9a. The display reported 60 Hz. An in-app driver did 10 flings in 16 seconds at the maximum fling speed of the device (21,000 px/s). A check in `RecyclerView` drawing counted each frame in which an item on screen had no rendered content.
-
-| `prerenderRatio` | Frames | Dropped frames | Blank frames | Sync requests |
-| --- | --- | --- | --- | --- |
-| 1 (default) | 952 | 6 | 0 | 3 |
-| 1 (default) | 953 | 5 | 0 | 2 |
-| 0.1 | 958 | 0 | 18 | 70 |
-| 0.1 | 959 | 0 | 14 | 78 |
-
-With the default `prerenderRatio`, items render ahead of time, and the list rarely needs a sync request. A `prerenderRatio` of 0.1 makes the list depend on sync requests, and then the sync timing on Android shows (see [Limitations](#limitations)).
+Measure your own items on a real device.
 
 ## Limitations
 
 - **iOS and Android only.** Web renders a `FlatList`.
 - **React Native 0.88 on iOS:** a sync request that comes from scrolling renders in the same frame. A request that comes from a layout change (for example, a change in the list's size) can render one frame late. React Native 0.89 renders both in the same frame.
-- **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. With the default `prerenderRatio`, items render ahead of time and this did not cause blank frames in the test above. It matters when prerendering cannot keep up, for example with a low `prerenderRatio`, a busy JavaScript thread or a slow device.
+- **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
 - **Items outside the rendered range unmount**, as in `FlatList`. State inside an item is lost when the item scrolls far away. Keep that state outside the item.
 - **Not tested yet:** horizontal lists, sections, sticky headers, `TextInput` in items, nested scroll views, and inverted lists. These are not supported.
 - Each child of the native list must be a list cell. Use `CollectionList`; do not render the native views yourself.
