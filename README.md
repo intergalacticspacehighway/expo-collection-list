@@ -16,7 +16,7 @@ A vertical list for Expo and React Native, backed by `UICollectionView` on iOS a
 
 ## Install
 
-The package is not on npm. Install it from GitHub (the repository is private, so you need access to it):
+The package is not on npm. Install it from GitHub:
 
 ```sh
 npm install github:intergalacticspacehighway/expo-collection-list
