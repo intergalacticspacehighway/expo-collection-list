@@ -1,7 +1,7 @@
 import { test } from '@e2e-dev/mobile';
 import { expect, type Screen } from 'e2e';
 
-import { boxOf, openExample, tolerance, wait } from './helpers';
+import { boxesInside, boxOf, openExample, tolerance, wait } from './helpers';
 
 // The Pages example opens with items 100 to 139, loads 20 older items when the start is near and
 // 20 newer items when the end is near, after a fake delay of 1.5 seconds.
@@ -94,4 +94,54 @@ test('Pages shows the empty component, with the header and the footer', async ({
   await screen.getByTestId('reset').tap();
   await expect(itemTitle(screen, 101)).toBeVisible();
   await expect(screen.getByTestId('list-empty')).toBeHidden();
+});
+
+test('Pages scrolls an item to the middle, to an offset and to the end', async ({
+  app,
+  screen,
+}) => {
+  await app.open();
+  await openPages(screen);
+  // Wait for the first older page, so that the data does not change during the test.
+  await expect(screen.getByTestId('loaded')).toHaveText('Loaded: Item 80 to Item 139');
+  const list = await boxOf(screen.getByTestId('list'));
+
+  // scrollToItem with viewPosition 0.5.
+  await screen.getByTestId('scroll-middle').tap();
+  await expect(async () => {
+    const row = await boxOf(screen.getByTestId('row-120'));
+    const rowCenter = row.y + row.height / 2;
+    const listCenter = list.y + list.height / 2;
+    expect(Math.abs(rowCenter - listCenter)).toBeLessThanOrEqual(tolerance(list) * 2);
+  }, 'item 120 is in the middle').toPass({ timeout: 5_000 });
+
+  // scrollToOffset 0 shows the header at the top.
+  await screen.getByTestId('scroll-offset').tap();
+  await expect(async () => {
+    const header = await boxOf(screen.getByTestId('list-header'));
+    expect(Math.abs(header.y - list.y)).toBeLessThanOrEqual(tolerance(list));
+  }, 'the header is at the top').toPass({ timeout: 5_000 });
+
+  // scrollToEnd shows the footer at the bottom.
+  await screen.getByTestId('scroll-end').tap();
+  await expect(async () => {
+    const footer = await boxOf(screen.getByTestId('list-footer'));
+    const gap = list.y + list.height - (footer.y + footer.height);
+    expect(Math.abs(gap)).toBeLessThanOrEqual(tolerance(list));
+  }, 'the footer is at the bottom').toPass({ timeout: 10_000 });
+});
+
+test('Pages draws a separator between two items', async ({ app, device, screen }) => {
+  await app.open();
+  await openPages(screen);
+  const list = await boxOf(screen.getByTestId('list'));
+  await expect(screen.getByTestId('row-102')).toBeVisible();
+  const upper = await boxOf(screen.getByTestId('row-101'));
+  const lower = await boxOf(screen.getByTestId('row-102'));
+  const separators = await boxesInside(device, 'separator', list);
+  const slack = tolerance(list);
+  const between = separators.filter(
+    (box) => box.y >= upper.y + upper.height - slack && box.y + box.height <= lower.y + slack
+  );
+  expect(between.length).toBe(1);
 });

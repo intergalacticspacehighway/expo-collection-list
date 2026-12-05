@@ -4,6 +4,7 @@ export type {
   CollectionListProps,
   CollectionListRenderItemInfo,
   CollectionListScrollEvent,
+  CollectionListScrollPosition,
   CollectionListComponent,
   CollectionListViewabilityConfig,
   CollectionListViewableItemsChangedInfo,

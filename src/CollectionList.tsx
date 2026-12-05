@@ -26,9 +26,25 @@ export type CollectionListRenderItemInfo<T> = {
   readonly index: number;
 };
 
+/** Where `scrollToIndex` and `scrollToItem` put the item, as in a `FlatList`. */
+export type CollectionListScrollPosition = {
+  /** Default: `true`. */
+  animated?: boolean;
+  /** 0 puts the item at the top of the list, 0.5 in the middle and 1 at the bottom. Default: 0. */
+  viewPosition?: number;
+  /** Moves the item down by this distance from that position. Default: 0. */
+  viewOffset?: number;
+};
+
 export type CollectionListMethods = {
-  /** Scrolls so that the item at `index` is at the top of the list. */
-  scrollToIndex: (params: { index: number; animated?: boolean }) => void;
+  /** Scrolls so that the item at `index` is at `viewPosition` (default: the top of the list). */
+  scrollToIndex: (params: { index: number } & CollectionListScrollPosition) => void;
+  /** Scrolls to the item, as `scrollToIndex` does. The item must be in `data`. */
+  scrollToItem: (params: { item: any } & CollectionListScrollPosition) => void;
+  /** Scrolls to the end of the content, with the footer. */
+  scrollToEnd: (params?: { animated?: boolean }) => void;
+  /** Scrolls to a distance from the top of the content. */
+  scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
   /** Returns the native view that scrolls and sends the scroll events. */
   getScrollableNode: () => HostInstance | null;
   /** Returns the native view that scrolls and sends the scroll events. */
@@ -94,6 +110,15 @@ export type CollectionListProps<T> = {
    * a `ScrollView`. The next sticky item pushes the current one up.
    */
   stickyHeaderIndices?: readonly number[];
+  /** Rendered between two items, not above the first item or below the last. */
+  ItemSeparatorComponent?: React.ComponentType<{ leadingItem: T }> | null;
+  /**
+   * Keeps the end of the list on the screen, for a chat: when the end of the content is within this
+   * distance before items are added at the end (or the last item grows), the list goes to the new
+   * end. It stays at the end while the new items measure, until the user drags the list. When the
+   * user has scrolled farther from the end, the list does not move. Off by default.
+   */
+  autoscrollToEndThreshold?: number;
   /** Rendered at the top of the list, above the first item. */
   ListHeaderComponent?: CollectionListComponent;
   ListHeaderComponentStyle?: StyleProp<ViewStyle>;
@@ -172,6 +197,7 @@ type NativeListProps = ViewProps &
     onStartReachedThreshold?: number;
     viewabilityThreshold?: number;
     viewabilityAreaMode?: boolean;
+    autoscrollToEndThreshold?: number;
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
     onEndReached?: (event: EdgeReachedEvent) => void;
     onStartReached?: (event: EdgeReachedEvent) => void;
@@ -181,7 +207,13 @@ type NativeListProps = ViewProps &
 
 // The ref of an Expo native view: the view functions, and the React Native view.
 type NativeListMethods = {
-  scrollToIndex: (index: number, animated: boolean) => Promise<void>;
+  scrollToIndex: (
+    index: number,
+    animated: boolean,
+    viewPosition: number,
+    viewOffset: number
+  ) => Promise<void>;
+  scrollToOffset: (offset: number, animated: boolean) => Promise<void>;
   getNativeRef: () => HostInstance | null;
 };
 
@@ -263,6 +295,8 @@ type ItemProps = {
   index: number;
   cellIndex: number;
   renderItem: (info: CollectionListRenderItemInfo<any>) => React.ReactNode;
+  // The separator below the item, or null for the last item.
+  Separator: React.ComponentType<{ leadingItem: any }> | null;
 };
 
 // Items that stay in the rendered range do not render again when the range changes.
@@ -271,11 +305,13 @@ const CollectionListItem = memo(function CollectionListItem({
   index,
   cellIndex,
   renderItem,
+  Separator,
 }: ItemProps) {
   const Cell = NativeCell!;
   return (
     <Cell index={cellIndex} style={styles.cell}>
       {renderItem({ item, index })}
+      {Separator != null ? <Separator leadingItem={item} /> : null}
     </Cell>
   );
 });
@@ -388,6 +424,8 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     prerenderRatio,
     showsVerticalScrollIndicator,
     stickyHeaderIndices,
+    ItemSeparatorComponent,
+    autoscrollToEndThreshold,
     ListHeaderComponent,
     ListHeaderComponentStyle,
     ListFooterComponent,
@@ -447,14 +485,59 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     setTracked({ data, insert });
   }
 
+  // The latest props and cell layout, for the event handlers and the ref methods.
+  const latest = useRef(props);
+  // The FlatList fallback calls the separator with more props. `leadingItem` is the same.
+  const Separator = ItemSeparatorComponent ?? null;
+  useLayoutEffect(() => {
+    latest.current = props;
+    layoutRef.current = layout;
+  });
+
   useImperativeHandle(ref, () => {
     const getScrollableNode = () => nativeRef.current?.getNativeRef() ?? null;
+    const scrollToIndex: CollectionListMethods['scrollToIndex'] = ({
+      index,
+      animated,
+      viewPosition,
+      viewOffset,
+    }) => {
+      if (nativeRef.current != null) {
+        nativeRef.current.scrollToIndex(
+          index + layoutRef.current.header,
+          animated ?? true,
+          viewPosition ?? 0,
+          viewOffset ?? 0
+        );
+      } else {
+        flatListRef.current?.scrollToIndex({ index, animated, viewPosition, viewOffset });
+      }
+    };
     const methods: CollectionListMethods = {
-      scrollToIndex: ({ index, animated }) => {
+      scrollToIndex,
+      scrollToItem: ({ item, ...position }) => {
+        const index = latest.current.data.indexOf(item);
+        if (index >= 0) {
+          scrollToIndex({ index, ...position });
+        }
+      },
+      scrollToEnd: (params) => {
+        const animated = params?.animated ?? true;
         if (nativeRef.current != null) {
-          nativeRef.current.scrollToIndex(index + layoutRef.current.header, animated ?? true);
+          // The last cell at the bottom of the list. It is the footer when there is one.
+          const last = layoutRef.current.count - 1;
+          if (last >= 0) {
+            nativeRef.current.scrollToIndex(last, animated, 1, 0);
+          }
         } else {
-          flatListRef.current?.scrollToIndex({ index, animated });
+          flatListRef.current?.scrollToEnd({ animated });
+        }
+      },
+      scrollToOffset: ({ offset, animated }) => {
+        if (nativeRef.current != null) {
+          nativeRef.current.scrollToOffset(offset, animated ?? true);
+        } else {
+          flatListRef.current?.scrollToOffset({ offset, animated });
         }
       },
       getScrollableNode,
@@ -493,13 +576,6 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     onMomentumScrollEnd,
     scrollEventThrottle,
   };
-
-  // The latest props and cell layout, for the event handlers and the ref methods.
-  const latest = useRef(props);
-  useLayoutEffect(() => {
-    latest.current = props;
-    layoutRef.current = layout;
-  });
 
   const handleRenderRangeChange = useCallback((event: RenderRangeChangeEvent) => {
     const { first, last, sync } = event.nativeEvent;
@@ -621,6 +697,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
         ListFooterComponentStyle={ListFooterComponentStyle}
         ListHeaderComponent={ListHeaderComponent ?? undefined}
         ListHeaderComponentStyle={ListHeaderComponentStyle}
+        ItemSeparatorComponent={Separator ?? undefined}
         data={data}
         initialNumToRender={initialNumToRender}
         keyExtractor={getKey}
@@ -682,6 +759,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
           item={item}
           key={getKey(item, index)}
           renderItem={renderItem}
+          Separator={index < layout.dataCount - 1 ? Separator : null}
         />
       );
     }
@@ -726,6 +804,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       stickyHeaderIndices={cellStickyIndices}
       style={style}
       testID={testID}
+      autoscrollToEndThreshold={autoscrollToEndThreshold ?? -1}
       viewabilityAreaMode={viewabilityConfig?.viewAreaCoveragePercentThreshold != null}
       viewabilityThreshold={onViewableItemsChanged != null ? viewabilityPercent / 100 : -1}>
       {cells}

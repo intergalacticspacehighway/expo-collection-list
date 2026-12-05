@@ -84,3 +84,55 @@ test('Chat mounts only the items near the screen', async ({ app, screen }) => {
   expect(stats.alive).toBeLessThan(100);
   expect(stats.mounted).toBeLessThan(150);
 });
+
+test('Chat stays at the end when a message is sent at the end', async ({ app, device, screen }) => {
+  await app.open();
+  await openExample(screen, 'chat');
+  const listNode = screen.getByTestId('list');
+  const list = await boxOf(listNode);
+  await expect(screen.getByText(NEWEST)).toBeVisible();
+  // Drag away from the end and back, as a user does. A drag clears the scroll target of
+  // `initialScrollIndex`, which also keeps the list at the end.
+  await listNode.swipe({ direction: 'up' });
+  await listNode.scrollTo('bottom');
+  await expect(screen.getByText(NEWEST)).toBeVisible();
+
+  for (const n of [1, 2, 3]) {
+    await screen.getByTestId('send').tap();
+    await expect(screen.getByText(new RegExp(`^New message ${n}\\b`))).toBeVisible();
+    // The new bubble is at the bottom of the list.
+    const bubbles = await boxesInside(device, 'chat-bubble', list);
+    const last = bubbles[bubbles.length - 1];
+    const gap = list.y + list.height - (last.y + last.height);
+    expect(gap).toBeGreaterThanOrEqual(-tolerance(list));
+    expect(gap).toBeLessThan(tolerance(list) * 4);
+  }
+});
+
+test('Chat does not move when a message is sent while older messages show', async ({
+  app,
+  device,
+  screen,
+}) => {
+  await app.open();
+  await openExample(screen, 'chat');
+  const listNode = screen.getByTestId('list');
+  const list = await boxOf(listNode);
+  await expect(screen.getByText(NEWEST)).toBeVisible();
+  await listNode.swipe({ direction: 'up' });
+  await listNode.swipe({ direction: 'up' });
+  const before = await boxesInside(device, 'chat-bubble', list);
+
+  await screen.getByTestId('send').tap();
+  await wait(1000);
+  const after = await boxesInside(device, 'chat-bubble', list);
+  expect(after.length).toBe(before.length);
+  for (let i = 0; i < before.length; i++) {
+    expect(Math.abs(after[i].y - before[i].y)).toBeLessThanOrEqual(tolerance(list));
+  }
+  await expect(screen.getByText(/^New message \d+/)).toBeHidden();
+
+  // The button at the bottom goes to the end, where the new message is.
+  await screen.getByTestId('scroll-end').tap();
+  await expect(screen.getByText(/^New message \d+/)).toBeVisible();
+});

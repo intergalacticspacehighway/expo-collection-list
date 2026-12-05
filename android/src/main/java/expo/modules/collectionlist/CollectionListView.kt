@@ -77,6 +77,16 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // The item that a scroll without animation goes to, until the user drags the list. Items above it
   // can change height after the scroll, so the list moves to it again after each update.
   private var scrollTargetIndex = -1
+  // Where the target item goes in the visible rect, as `viewPosition` and `viewOffset` (in pixels)
+  // in a `FlatList`: 0 is the top, 1 the bottom.
+  private var targetViewPosition = 0f
+  private var targetViewOffset = 0f
+
+  // When the last item is within this distance (in pixels) of the bottom before an update that adds
+  // items at the end or changes the last item, the list goes to the end, or -1.
+  private var autoscrollToEndThreshold = -1f
+  // The item count of the last update, which the RecyclerView children still use.
+  private var laidOutItemCount = 0
 
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   private var initialScrollIndex = -1
@@ -223,8 +233,38 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       return
     }
     val target = min(initialScrollIndex, itemCount - 1)
-    scrollTargetIndex = target
-    layoutManager.scrollToPositionWithOffset(target, 0)
+    setScrollTarget(target, 0f, 0f)
+    layoutManager.scrollToPositionWithOffset(target, targetOffset(target))
+  }
+
+  fun setAutoscrollToEndThreshold(threshold: Float) {
+    autoscrollToEndThreshold = if (threshold >= 0) PixelUtil.toPixelFromDIP(threshold) else -1f
+  }
+
+  private fun setScrollTarget(index: Int, viewPosition: Float, viewOffset: Float) {
+    scrollTargetIndex = index
+    targetViewPosition = viewPosition
+    targetViewOffset = viewOffset
+  }
+
+  /**
+   * The offset from the top of the list that puts the item at `index` at the target position, as in
+   * a `FlatList`: `viewPosition` 0 puts it at the top, 0.5 in the middle and 1 at the bottom, and
+   * `viewOffset` moves it down by that distance.
+   */
+  private fun targetOffset(index: Int): Int {
+    val viewport = recyclerView.height - recyclerView.paddingTop - recyclerView.paddingBottom
+    return ((viewport - heightOfItem(index)) * targetViewPosition + targetViewOffset).roundToInt()
+  }
+
+  /** True if the last item of the last update ends within the autoscroll threshold of the bottom. */
+  private fun isAtEnd(): Boolean {
+    if (autoscrollToEndThreshold < 0 || laidOutItemCount == 0 || recyclerView.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
+      return false
+    }
+    val last = layoutManager.findViewByPosition(laidOutItemCount - 1) ?: return false
+    val bottom = recyclerView.height - recyclerView.paddingBottom
+    return layoutManager.getDecoratedBottom(last) - bottom <= autoscrollToEndThreshold
   }
 
   fun setScrollEventThrottle(throttle: Int) {
@@ -481,6 +521,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   }
 
   private fun applyPendingUpdates() {
+    val wasAtEnd = didApplyInitialScrollIndex && isAtEnd()
     applyInitialScrollIndexIfNeeded()
     // Items inserted above others: move the heights before the cells record theirs at the new
     // indices. The RecyclerView still has the old positions until the data reloads.
@@ -515,10 +556,20 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       resizedCells.clear()
     }
 
+    // A scroll target on the old last item (for example, from the last update) moves to the new
+    // last item. Other scroll targets stay.
+    val hasOtherTarget = scrollTargetIndex >= 0 && scrollTargetIndex != laidOutItemCount - 1 + insertCount
+    if (wasAtEnd && !hasOtherTarget && (itemCount > laidOutItemCount || (itemCount - 1) in changedIndices)) {
+      // Items were added at the end, or the last item changed: stay at the end. As a scroll target,
+      // the last item stays at the bottom while it measures, until the user drags the list.
+      setScrollTarget(itemCount - 1, 1f, 0f)
+    }
+    laidOutItemCount = itemCount
+
     if (changedIndices.isNotEmpty() || needsReloadData) {
       if (scrollTargetIndex in 0 until itemCount) {
         // The scroll target replaces the anchor.
-        layoutManager.scrollToPositionWithOffset(scrollTargetIndex, 0)
+        layoutManager.scrollToPositionWithOffset(scrollTargetIndex, targetOffset(scrollTargetIndex))
       } else {
         keepAnchor(changedIndices, insertIndex, insertCount)
       }
@@ -883,14 +934,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   // MARK: - Commands
 
-  fun scrollToIndex(index: Int, animated: Boolean) {
+  fun scrollToIndex(index: Int, animated: Boolean, viewPosition: Float = 0f, viewOffset: Float = 0f) {
     if (itemCount == 0) {
       return
     }
     val target = index.coerceIn(0, itemCount - 1)
     // An animated scroll goes to the estimated position only. Moving the target while the animation
     // runs would make it jump.
-    scrollTargetIndex = if (animated) -1 else target
+    setScrollTarget(if (animated) -1 else target, viewPosition.coerceIn(0f, 1f), PixelUtil.toPixelFromDIP(viewOffset))
     if (animated) {
       recyclerView.stopScroll()
       // A smooth scroll moves at a fixed speed and lays out every item that it passes, so a far
@@ -913,15 +964,47 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
           }
         }
       }
+      val position = targetViewPosition
+      val offset = targetViewOffset
       val scroller = object : LinearSmoothScroller(context) {
-        override fun getVerticalSnapPreference(): Int = SNAP_TO_START
+        // The distance that puts the view at the target position in the box of the list.
+        override fun calculateDtToFit(viewStart: Int, viewEnd: Int, boxStart: Int, boxEnd: Int, snapPreference: Int): Int {
+          val desiredStart = boxStart + ((boxEnd - boxStart) - (viewEnd - viewStart)) * position + offset
+          return desiredStart.roundToInt() - viewStart
+        }
       }
       scroller.targetPosition = target
       layoutManager.startSmoothScroll(scroller)
     } else {
       recyclerView.stopScroll()
-      layoutManager.scrollToPositionWithOffset(target, 0)
+      layoutManager.scrollToPositionWithOffset(target, targetOffset(target))
     }
+  }
+
+  /** Scrolls to `offset` (in dp) from the top of the content. */
+  fun scrollToOffset(offset: Float, animated: Boolean) {
+    if (itemCount == 0) {
+      return
+    }
+    setScrollTarget(-1, 0f, 0f)
+    recyclerView.stopScroll()
+    val target = max(0f, PixelUtil.toPixelFromDIP(offset)).toLong()
+    if (animated) {
+      recyclerView.smoothScrollBy(0, (target - contentOffsetY()).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt())
+      return
+    }
+    // The last item whose top is at or above the offset.
+    var low = 0
+    var high = itemCount - 1
+    while (low < high) {
+      val middle = (low + high + 1) / 2
+      if (sumOfHeights(middle) <= target) {
+        low = middle
+      } else {
+        high = middle - 1
+      }
+    }
+    layoutManager.scrollToPositionWithOffset(low, -(target - sumOfHeights(low)).toInt())
   }
 
   // MARK: - RecyclerView

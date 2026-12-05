@@ -64,6 +64,9 @@ NS_ASSUME_NONNULL_BEGIN
 // visible for the item to be viewable, or -1 for no `onViewableRangeChange`.
 - (void)setViewabilityThreshold:(CGFloat)threshold NS_SWIFT_NAME(setViewabilityThreshold(_:));
 - (void)setViewabilityAreaMode:(BOOL)areaMode NS_SWIFT_NAME(setViewabilityAreaMode(_:));
+// When the end of the content is within this distance before an update that
+// makes the content taller, the list goes to the end, or -1.
+- (void)setAutoscrollToEndThreshold:(CGFloat)threshold NS_SWIFT_NAME(setAutoscrollToEndThreshold(_:));
 // `count` items were inserted at `index`. The id changes for each insert. The
 // items on the screen keep their position.
 - (void)setItemsInsertedWithId:(NSInteger)insertId
@@ -78,7 +81,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)hostDidLayoutSubviews;
 - (void)hostDidMoveToWindow;
 
-- (void)scrollToIndex:(NSInteger)index animated:(BOOL)animated NS_SWIFT_NAME(scrollToIndex(_:animated:));
+// Scrolls so that the item at `index` is at `viewPosition` in the visible rect
+// (0 is the top, 1 the bottom), moved down by `viewOffset`, as in a `FlatList`.
+- (void)scrollToIndex:(NSInteger)index
+             animated:(BOOL)animated
+         viewPosition:(CGFloat)viewPosition
+           viewOffset:(CGFloat)viewOffset NS_SWIFT_NAME(scrollToIndex(_:animated:viewPosition:viewOffset:));
+- (void)scrollToOffset:(CGFloat)offset animated:(BOOL)animated NS_SWIFT_NAME(scrollToOffset(_:animated:));
 
 @end
 

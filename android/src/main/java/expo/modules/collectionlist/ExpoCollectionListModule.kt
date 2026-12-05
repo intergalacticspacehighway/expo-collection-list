@@ -65,6 +65,10 @@ class ExpoCollectionListModule : Module() {
         view.setViewabilityAreaMode(areaMode ?: false)
       }
 
+      Prop("autoscrollToEndThreshold") { view: CollectionListView, threshold: Double? ->
+        view.setAutoscrollToEndThreshold((threshold ?: -1.0).toFloat())
+      }
+
       // [id, index, count]
       Prop("itemsInserted") { view: CollectionListView, insert: List<Int>? ->
         if (insert != null && insert.size == 3) {
@@ -76,8 +80,13 @@ class ExpoCollectionListModule : Module() {
         view.setShowsVerticalScrollIndicator(shows ?: true)
       }
 
-      AsyncFunction("scrollToIndex") { view: CollectionListView, index: Int, animated: Boolean ->
-        view.scrollToIndex(index, animated)
+      AsyncFunction("scrollToIndex") {
+        view: CollectionListView, index: Int, animated: Boolean, viewPosition: Double, viewOffset: Double ->
+        view.scrollToIndex(index, animated, viewPosition.toFloat(), viewOffset.toFloat())
+      }.runOnQueue(Queues.MAIN)
+
+      AsyncFunction("scrollToOffset") { view: CollectionListView, offset: Double, animated: Boolean ->
+        view.scrollToOffset(offset.toFloat(), animated)
       }.runOnQueue(Queues.MAIN)
 
       // The list hosts each item view in the RecyclerView item for its index, not as a direct

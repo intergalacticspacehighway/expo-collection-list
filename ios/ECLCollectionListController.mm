@@ -440,6 +440,13 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // Item that an animated `scrollToIndex` scrolls to, or -1. When the
   // animation ends, it becomes the scroll target.
   NSInteger _animatedTargetIndex;
+  // Where the target item goes in the visible rect, as `viewPosition` and
+  // `viewOffset` in a `FlatList`: 0 is the top, 1 the bottom.
+  CGFloat _targetViewPosition;
+  CGFloat _targetViewOffset;
+  // When the end of the content is within this distance before an update that
+  // makes the content taller, the list goes to the end, or -1.
+  CGFloat _autoscrollToEndThreshold;
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   NSInteger _initialScrollIndex;
   BOOL _didApplyInitialScrollIndex;
@@ -504,6 +511,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _endThreshold = -1;
     _startThreshold = -1;
     _viewabilityThreshold = -1;
+    _autoscrollToEndThreshold = -1;
     [self _resetState];
   }
   return self;
@@ -638,6 +646,11 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _viewabilityAreaMode = areaMode;
   _hasSentViewableRange = NO;
   [self _setNeedsLayoutUpdate];
+}
+
+- (void)setAutoscrollToEndThreshold:(CGFloat)threshold
+{
+  _autoscrollToEndThreshold = threshold;
 }
 
 - (void)setItemsInsertedWithId:(NSInteger)insertId atIndex:(NSInteger)index count:(NSInteger)count
@@ -920,7 +933,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   if (_initialScrollIndex < 0) {
     return;
   }
-  _scrollTargetIndex = std::min(_initialScrollIndex, _itemCount - 1);
+  [self _setScrollTarget:std::min(_initialScrollIndex, _itemCount - 1) viewPosition:0 viewOffset:0];
   _needsLayoutUpdate = YES;
 }
 
@@ -965,6 +978,12 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // them until `_updateTopsIfNeeded` runs.
   CGFloat offsetY = _collectionView.contentOffset.y;
   NSInteger oldItemCount = (NSInteger)_tops.size() - 1;
+  CGFloat oldContentHeight = _tops.back();
+  CGFloat viewportHeight = _collectionView.bounds.size.height;
+  // The user is at the end, and does not touch or fling the list.
+  BOOL wasAtEnd = _autoscrollToEndThreshold >= 0 && oldItemCount > 0 && _didApplyInitialScrollIndex &&
+      viewportHeight > 0 && !_collectionView.isTracking && !_collectionView.isDecelerating &&
+      oldContentHeight - (offsetY + viewportHeight) <= _autoscrollToEndThreshold;
   NSInteger anchorIndex = -1;
   CGFloat anchorTop = 0;
   if ((offsetY > 0 || insertCount > 0) && oldItemCount > 0 && _itemCount > 0) {
@@ -990,6 +1009,15 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
 
   [self _updateTopsIfNeeded];
+  // A scroll target on the old last item (for example, from the last update)
+  // moves to the new last item. Other scroll targets stay.
+  BOOL hasOtherTarget = (_scrollTargetIndex >= 0 && _scrollTargetIndex != oldItemCount - 1) || _animatedTargetIndex >= 0;
+  if (wasAtEnd && _tops.back() > oldContentHeight + 0.5 && !hasOtherTarget) {
+    // Items were added at the end, or the last items grew: stay at the end.
+    // As a scroll target, the last item stays at the bottom while it measures,
+    // until the user drags the list.
+    [self _setScrollTarget:_itemCount - 1 viewPosition:1 viewOffset:0];
+  }
   CGFloat delta = anchorIndex >= 0 ? _tops[anchorIndex] - anchorTop : 0;
   if (_scrollTargetIndex >= 0) {
     // The scroll target replaces the anchor.
@@ -1020,10 +1048,27 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
 }
 
+- (void)_setScrollTarget:(NSInteger)index viewPosition:(CGFloat)viewPosition viewOffset:(CGFloat)viewOffset
+{
+  _scrollTargetIndex = index;
+  _animatedTargetIndex = -1;
+  _targetViewPosition = viewPosition;
+  _targetViewOffset = viewOffset;
+}
+
+/*
+ * The content offset that puts the item at `index` at the target position, as
+ * in a `FlatList`: `viewPosition` 0 puts it at the top, 0.5 in the middle and
+ * 1 at the bottom, and `viewOffset` moves it down by that distance.
+ */
 - (CGFloat)_contentOffsetForItemAtIndex:(NSInteger)index
 {
-  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - _collectionView.bounds.size.height);
-  return std::min([self layoutTopOfItemAtIndex:index], maxOffset);
+  CGFloat height = _collectionView.bounds.size.height;
+  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - height);
+  CGFloat top = [self layoutTopOfItemAtIndex:index];
+  CGFloat itemHeight = [self layoutTopOfItemAtIndex:index + 1] - top;
+  CGFloat offset = top - _targetViewPosition * (height - itemHeight) - _targetViewOffset;
+  return std::clamp<CGFloat>(offset, 0, maxOffset);
 }
 
 #pragma mark - Render range
@@ -1401,12 +1446,17 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 
 #pragma mark - Commands
 
-- (void)scrollToIndex:(NSInteger)index animated:(BOOL)animated
+- (void)scrollToIndex:(NSInteger)index
+                 animated:(BOOL)animated
+             viewPosition:(CGFloat)viewPosition
+               viewOffset:(CGFloat)viewOffset
 {
   if (_itemCount == 0) {
     return;
   }
   index = std::clamp<NSInteger>(index, 0, _itemCount - 1);
+  _targetViewPosition = std::clamp<CGFloat>(viewPosition, 0, 1);
+  _targetViewOffset = viewOffset;
   if (!animated) {
     _scrollTargetIndex = index;
     _animatedTargetIndex = -1;
@@ -1435,6 +1485,14 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     [_collectionView setContentOffset:CGPointMake(0, std::max<CGFloat>(0, start)) animated:NO];
   }
   [_collectionView setContentOffset:CGPointMake(0, target) animated:YES];
+}
+
+- (void)scrollToOffset:(CGFloat)offset animated:(BOOL)animated
+{
+  _scrollTargetIndex = -1;
+  _animatedTargetIndex = -1;
+  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - _collectionView.bounds.size.height);
+  [_collectionView setContentOffset:CGPointMake(0, std::clamp<CGFloat>(offset, 0, maxOffset)) animated:animated];
 }
 
 @end

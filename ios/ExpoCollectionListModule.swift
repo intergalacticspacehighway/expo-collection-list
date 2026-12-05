@@ -59,6 +59,10 @@ public class ExpoCollectionListModule: Module {
         view.controller.setViewabilityAreaMode(areaMode ?? false)
       }
 
+      Prop("autoscrollToEndThreshold") { (view: CollectionListView, threshold: Double?) in
+        view.controller.setAutoscrollToEndThreshold(CGFloat(threshold ?? -1))
+      }
+
       // [id, index, count]
       Prop("itemsInserted") { (view: CollectionListView, insert: [Int]?) in
         guard let insert, insert.count == 3 else {
@@ -71,8 +75,14 @@ public class ExpoCollectionListModule: Module {
         view.controller.setShowsVerticalScrollIndicator(shows ?? true)
       }
 
-      AsyncFunction("scrollToIndex") { (view: CollectionListView, index: Int, animated: Bool) in
-        view.controller.scrollToIndex(index, animated: animated)
+      AsyncFunction("scrollToIndex") {
+        (view: CollectionListView, index: Int, animated: Bool, viewPosition: Double, viewOffset: Double) in
+        view.controller.scrollToIndex(
+          index, animated: animated, viewPosition: CGFloat(viewPosition), viewOffset: CGFloat(viewOffset))
+      }
+
+      AsyncFunction("scrollToOffset") { (view: CollectionListView, offset: Double, animated: Bool) in
+        view.controller.scrollToOffset(CGFloat(offset), animated: animated)
       }
     }
   }

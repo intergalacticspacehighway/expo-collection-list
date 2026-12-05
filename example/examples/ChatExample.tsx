@@ -1,5 +1,5 @@
 import { CollectionList, type CollectionListMethods } from 'expo-collection-list';
-import { memo, useCallback, useMemo, useRef } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -77,13 +77,38 @@ const DateChip = memo(function DateChip({ label }: { label: string }) {
   );
 });
 
+let sentCount = 0;
+
+/** A new outgoing message, as the composer sends it. */
+function createSentMessage(previous: ChatItem | undefined): Message {
+  sentCount++;
+  return {
+    type: 'message',
+    id: `sent-${sentCount}`,
+    text: `New message ${sentCount}`,
+    outgoing: true,
+    sender: 'me',
+    senderColor: COLORS.text,
+    time: 'now',
+    status: 'sent',
+    firstInGroup: !(previous?.type === 'message' && previous.sender === 'me'),
+    emojiOnly: false,
+  };
+}
+
 export function ChatExample({ onBack }: { onBack: () => void }) {
-  const data = useMemo(() => createChat(MESSAGE_COUNT), []);
+  const [data, setData] = useState(() => createChat(MESSAGE_COUNT));
   const listRef = useRef<CollectionListMethods>(null);
 
   const scrollToLatest = useCallback((animated: boolean) => {
-    listRef.current?.scrollToIndex({ index: data.length - 1, animated });
-  }, [data.length]);
+    listRef.current?.scrollToEnd({ animated });
+  }, []);
+
+  // The list stays at the end for the new message when the user is at the end. Otherwise it does
+  // not move.
+  const send = useCallback(() => {
+    setData((prev) => [...prev, createSentMessage(prev[prev.length - 1])]);
+  }, []);
 
   const scrollToOldest = useCallback(() => {
     listRef.current?.scrollToIndex({ index: 0, animated: false });
@@ -132,6 +157,7 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
         initialNumToRender={20}
         // A chat opens at the newest message. The list is not inverted, so it starts at the end.
         initialScrollIndex={data.length - 1}
+        autoscrollToEndThreshold={100}
         style={styles.list}
         testID="list"
       />
@@ -145,9 +171,9 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
           <View style={styles.input}>
             <Text style={styles.inputPlaceholder}>Message</Text>
           </View>
-          <View style={styles.send}>
+          <Pressable onPress={send} style={styles.send} testID="send">
             <Text style={styles.sendText}>➤</Text>
-          </View>
+          </Pressable>
         </View>
       </SafeAreaView>
     </View>

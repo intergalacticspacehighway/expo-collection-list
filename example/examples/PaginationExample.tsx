@@ -36,12 +36,16 @@ function createRows(from: number, to: number): Row[] {
 
 const RowItem = memo(function RowItem({ row }: { row: Row }) {
   return (
-    <View style={styles.row}>
+    <View style={styles.row} testID={`row-${row.id}`}>
       <Text style={styles.rowTitle}>{`Item ${row.id}`}</Text>
       <Text style={styles.rowText}>{row.text}</Text>
     </View>
   );
 });
+
+function Separator() {
+  return <View style={styles.separator} testID="separator" />;
+}
 
 function Loading({ label, done, testID }: { label: string; done: string | null; testID: string }) {
   return (
@@ -143,6 +147,23 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
             testID="reset">
             <Text style={styles.buttonText}>Reset</Text>
           </Pressable>
+          <Pressable
+            onPress={() => {
+              const item = rows.find((row) => row.id === 120);
+              if (item != null) {
+                listRef.current?.scrollToItem({ item, animated: false, viewPosition: 0.5 });
+              }
+            }}
+            style={styles.button}
+            testID="scroll-middle">
+            <Text style={styles.buttonText}>Item 120 to middle</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => listRef.current?.scrollToOffset({ offset: 0, animated: false })}
+            style={styles.button}
+            testID="scroll-offset">
+            <Text style={styles.buttonText}>Offset 0</Text>
+          </Pressable>
         </View>
       </View>
       <CollectionList
@@ -165,6 +186,7 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
             testID="list-header"
           />
         }
+        ItemSeparatorComponent={Separator}
         data={rows}
         estimatedItemSize={70}
         keyExtractor={(row) => String(row.id)}
@@ -195,7 +217,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   barText: { color: '#444', fontSize: 12 },
-  buttons: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  buttons: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
   button: {
     backgroundColor: '#e5e5ea',
     borderRadius: 6,
@@ -212,6 +234,12 @@ const styles = StyleSheet.create({
   },
   rowTitle: { fontSize: 15, fontWeight: '600' },
   rowText: { color: '#555', fontSize: 14, marginTop: 2 },
+  separator: {
+    backgroundColor: '#c7c7cc',
+    height: 1,
+    marginHorizontal: 32,
+    marginVertical: 2,
+  },
   loading: {
     alignItems: 'center',
     flexDirection: 'row',

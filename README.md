@@ -69,6 +69,8 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
 | `showsVerticalScrollIndicator` | `boolean` | `true` | |
 | `stickyHeaderIndices` | `number[]` | | Indices of the items that stick to the top of the list, as in a `ScrollView`. See [Sticky headers](#sticky-headers). |
+| `ItemSeparatorComponent` | `ComponentType<{ leadingItem }>` | | Rendered between two items, as in a `FlatList`. `leadingItem` is the item above the separator. It is not rendered after the last item. |
+| `autoscrollToEndThreshold` | `number` | | For a chat: when the end of the list is within this distance of the bottom (in dp), and items are added at the end or the last item grows, the list stays at the end. When the user scrolls up to older items, the list does not move. Off when not set. iOS and Android only. |
 | `ListHeaderComponent` | component or element | | Rendered above the first item. |
 | `ListHeaderComponentStyle` | `StyleProp<ViewStyle>` | | Style of the view around the header. |
 | `ListFooterComponent` | component or element | | Rendered below the last item. |
@@ -93,7 +95,10 @@ export function Messages({ messages }: { messages: Message[] }) {
 
 | Method | Description |
 | --- | --- |
-| `scrollToIndex({ index, animated? })` | Scrolls so that the item at `index` is at the top. `animated` defaults to `true`. Without animation, the list moves to the item again after the item's real height is known. |
+| `scrollToIndex({ index, animated?, viewPosition?, viewOffset? })` | Scrolls to the item at `index`, as in a `FlatList`. `viewPosition` 0 (the default) puts the item at the top, 0.5 in the middle and 1 at the bottom. `viewOffset` moves the item down by that distance. `animated` defaults to `true`. Without animation, the list moves to the item again after the item's real height is known. |
+| `scrollToItem({ item, animated?, viewPosition?, viewOffset? })` | The same as `scrollToIndex`, for the index of `item` in `data`. |
+| `scrollToEnd({ animated? })` | Scrolls to the end of the list. The footer shows at the bottom. |
+| `scrollToOffset({ offset, animated? })` | Scrolls to a distance from the top of the content. |
 | `getScrollableNode()` | Returns the native view that scrolls and sends the scroll events. |
 | `getNativeScrollRef()` | The same as `getScrollableNode()`. |
 
@@ -188,13 +193,13 @@ The [`example`](example) folder has an Expo app with eight lists. Each list is o
 
 | Example | What it tests |
 | --- | --- |
-| Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `initialScrollIndex` opens it at the end. |
+| Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `initialScrollIndex` opens it at the end. The send button adds a message. `autoscrollToEndThreshold` keeps the list at the end when it is at the end. |
 | Feed | 5,000 posts with text of different lengths, network images in 40% of the posts and a like button. |
 | Photos | 12,000 network photos in rows of three, with a header for each month. The list has one column, so each item is a row of photos. |
 | Contacts | 20,000 short rows with a `Switch`, and a sticky header for each letter. Many items fit on the screen, so each frame needs more new items. |
 | Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
-| Pages | Items 100 to 139 at the start. `onStartReached` adds 20 older items above the screen and `onEndReached` adds 20 newer items, after a delay. A header and a footer show the loading state, **Clear** shows the empty component, and a line shows the viewable items. |
+| Pages | Items 100 to 139 at the start. `onStartReached` adds 20 older items above the screen and `onEndReached` adds 20 newer items, after a delay. A header and a footer show the loading state, **Clear** shows the empty component, and a line shows the viewable items. A separator shows between two items. Buttons scroll Item 120 to the middle (`scrollToItem` with `viewPosition: 0.5`) and to offset 0 (`scrollToOffset`). |
 | Scroll events | A Reanimated `useAnimatedScrollHandler` moves a header and a progress bar, and a log shows each scroll event. A button changes to the JavaScript event props. |
 
 ```sh
@@ -213,9 +218,9 @@ The example app has end-to-end tests in [`example/e2e`](example/e2e). They use t
 
 | File | What it checks |
 | --- | --- |
-| `chat.e2e.ts` | Chat opens with the newest message at the bottom of the list. The bubbles have a height and do not overlap, at open, after scrolls to older messages, and after a jump to the top and back to the end. Fewer than 100 items are mounted after the open. |
+| `chat.e2e.ts` | Chat opens with the newest message at the bottom of the list. The bubbles have a height and do not overlap, at open, after scrolls to older messages, and after a jump to the top and back to the end. Fewer than 100 items are mounted after the open. A sent message shows at the bottom when the list is at the end. When older messages show, a sent message does not move the list. |
 | `contacts.e2e.ts` | The "A" header stays pinned at the top of the list while the list scrolls. After **End**, "Z" is pinned. After **Top**, "A" shows again with its full height. Fewer than 100 items are mounted after the open. |
-| `pages.e2e.ts` | When older items load above the screen, an item on the screen stays at the same position. Scrolling up loads the next older page. Scrolling down loads newer pages until the last item and the "No newer items" footer. The first and last viewable items in the text are on the screen. **Clear** shows the empty component with the header and the footer. |
+| `pages.e2e.ts` | When older items load above the screen, an item on the screen stays at the same position. Scrolling up loads the next older page. Scrolling down loads newer pages until the last item and the "No newer items" footer. The first and last viewable items in the text are on the screen. **Clear** shows the empty component with the header and the footer. Item 120 scrolls to the middle, offset 0 shows the header at the top, and **End** shows the footer at the bottom. One separator shows between two items. |
 | `examples.e2e.ts` | Each example opens, scrolls and goes back to the home screen. |
 | `android-perf.e2e.ts` | Android only. With adb, after Chat or Contacts opens: the app has fewer than 1,000 views (each RecyclerView item is a view), and the idle list draws no more than 2 frames in 2 seconds. |
 

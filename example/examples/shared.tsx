@@ -44,7 +44,7 @@ export function Header({ title, subtitle, onBack, listRef, count, dark }: Header
         </Pressable>
         <Pressable
           hitSlop={6}
-          onPress={() => listRef.current?.scrollToIndex({ index: count - 1, animated: true })}
+          onPress={() => listRef.current?.scrollToEnd({ animated: true })}
           style={styles.button}
           testID="scroll-end">
           <Text style={[styles.buttonText, { color }]}>End</Text>
