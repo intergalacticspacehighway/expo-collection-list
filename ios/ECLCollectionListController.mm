@@ -440,6 +440,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // Item that an animated `scrollToIndex` scrolls to, or -1. When the
   // animation ends, it becomes the scroll target.
   NSInteger _animatedTargetIndex;
+  // The `initialScrollIndex` prop, or -1, and whether the list went to it.
+  NSInteger _initialScrollIndex;
+  BOOL _didApplyInitialScrollIndex;
 
   // Scroll events, as in a React Native `ScrollView`.
   NSTimeInterval _scrollEventThrottle;
@@ -475,6 +478,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _resizedCells = [NSMutableSet new];
     _estimatedItemSize = 50;
     _prerenderRatio = 1;
+    _initialScrollIndex = -1;
     [self _resetState];
   }
   return self;
@@ -500,6 +504,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _lastAsyncRequest = kEmptyRange;
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
+  _didApplyInitialScrollIndex = NO;
 }
 
 #pragma mark - Props
@@ -537,6 +542,12 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 - (void)setPrerenderRatio:(CGFloat)prerenderRatio
 {
   _prerenderRatio = std::max<CGFloat>(0, prerenderRatio);
+}
+
+- (void)setInitialScrollIndex:(NSInteger)initialScrollIndex
+{
+  // As in a `FlatList`, the list uses the value only for its first layout.
+  _initialScrollIndex = initialScrollIndex;
 }
 
 - (void)setScrollEventThrottle:(double)scrollEventThrottle
@@ -790,8 +801,27 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     }
     _needsLayoutUpdate = YES;
   }
+  [self _applyInitialScrollIndexIfNeeded];
   [self _applyLayoutUpdateIfNeeded];
   [self _updateRenderRange];
+}
+
+/*
+ * Goes to `initialScrollIndex` in the first layout that has items and a size,
+ * before the first frame shows. The item is the scroll target, so the list
+ * stays at it while measured heights replace the estimates.
+ */
+- (void)_applyInitialScrollIndexIfNeeded
+{
+  if (_didApplyInitialScrollIndex || _itemCount == 0 || _collectionView.bounds.size.height <= 0) {
+    return;
+  }
+  _didApplyInitialScrollIndex = YES;
+  if (_initialScrollIndex < 0) {
+    return;
+  }
+  _scrollTargetIndex = std::min(_initialScrollIndex, _itemCount - 1);
+  _needsLayoutUpdate = YES;
 }
 
 - (void)hostDidMoveToWindow
@@ -845,6 +875,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     delta = 0;
   }
 
+  BOOL didReloadData = _needsReloadData;
   if (_needsReloadData) {
     _needsReloadData = NO;
     [_collectionView reloadData];
@@ -858,6 +889,12 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
 
   if (_scrollTargetIndex >= 0) {
+    if (didReloadData) {
+      // The collection view updates its content size in its next layout, and
+      // then moves an offset that is out of the old content size back into it.
+      // Lay it out first, so that the offset of the target stays.
+      [_collectionView layoutIfNeeded];
+    }
     _collectionView.contentOffset = CGPointMake(0, [self _contentOffsetForItemAtIndex:_scrollTargetIndex]);
   }
 }
@@ -933,6 +970,12 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   ExpoFabricViewObjC *hostView = _hostView;
   if (_itemCount == 0 || hostView.window == nil || ![hostView ecl_hasEventEmitter]) {
     return;
+  }
+  if (!_didApplyInitialScrollIndex) {
+    // Go to `initialScrollIndex` first, so that the list does not request the
+    // items at the top.
+    [self _applyInitialScrollIndexIfNeeded];
+    [self _applyLayoutUpdateIfNeeded];
   }
   CGRect bounds = _collectionView.bounds;
   CGFloat height = bounds.size.height;

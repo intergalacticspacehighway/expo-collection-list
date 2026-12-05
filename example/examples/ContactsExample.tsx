@@ -28,12 +28,18 @@ type ContactRow =
       favorite: boolean;
     };
 
+// The names are ASCII, so code point order is alphabetical. `localeCompare` gives the same order,
+// but on Android, Hermes makes it slow: sorting 20,000 contacts with it takes seconds.
+function compare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function createRows(count: number): ContactRow[] {
   const contacts = Array.from({ length: count }, (_, i) => {
     const last = pick(LAST, i * 2 + 1);
     const first = pick(FIRST, i * 2 + 2);
     return { last, first, i };
-  }).sort((a, b) => a.last.localeCompare(b.last) || a.first.localeCompare(b.first) || a.i - b.i);
+  }).sort((a, b) => compare(a.last, b.last) || compare(a.first, b.first) || a.i - b.i);
 
   const rows: ContactRow[] = [];
   let letter = '';

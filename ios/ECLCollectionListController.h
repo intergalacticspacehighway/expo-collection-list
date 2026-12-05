@@ -50,6 +50,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Native `ScrollView`.
 - (void)setStickyHeaderIndices:(NSArray<NSNumber *> *)stickyHeaderIndices
     NS_SWIFT_NAME(setStickyHeaderIndices(_:));
+// The index to show at the top of the list in its first layout, or -1, as in a
+// `FlatList`.
+- (void)setInitialScrollIndex:(NSInteger)initialScrollIndex NS_SWIFT_NAME(setInitialScrollIndex(_:));
 // The minimum time between two `onScroll` events, in milliseconds, as in a
 // React Native `ScrollView`.
 - (void)setScrollEventThrottle:(double)scrollEventThrottle NS_SWIFT_NAME(setScrollEventThrottle(_:));

@@ -1,5 +1,5 @@
 import { CollectionList, type CollectionListMethods } from 'expo-collection-list';
-import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useMemo, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -87,12 +87,6 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
     listRef.current?.scrollToIndex({ index: 0, animated: false });
   }, []);
 
-  // A chat opens at the newest message. The list is not inverted, so scroll to the end.
-  useEffect(() => {
-    const id = requestAnimationFrame(() => scrollToLatest(false));
-    return () => cancelAnimationFrame(id);
-  }, [scrollToLatest]);
-
   const renderItem = useCallback(
     ({ item }: { item: ChatItem }) =>
       item.type === 'date' ? <DateChip label={item.label} /> : <MessageBubble message={item} />,
@@ -128,6 +122,8 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
         renderItem={renderItem}
         estimatedItemSize={60}
         initialNumToRender={20}
+        // A chat opens at the newest message. The list is not inverted, so it starts at the end.
+        initialScrollIndex={data.length - 1}
         style={styles.list}
       />
 

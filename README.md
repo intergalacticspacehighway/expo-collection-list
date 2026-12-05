@@ -65,6 +65,7 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `keyExtractor` | `(item, index) => string` | `item.key`, then `item.id`, then the index | A stable key for each item. |
 | `estimatedItemSize` | `number` | `50` | Height for items that are not measured yet. After some items render, the list uses their mean height. |
 | `initialNumToRender` | `number` | `10` | Items to render before the list asks for items. |
+| `initialScrollIndex` | `number` | | Index of the item at the top of the list when it first shows, as in a `FlatList`. The first render starts at this item, and the first frame shows it, so you do not need `scrollToIndex` after mount. For a chat, use `data.length - 1`. The list uses the value only for its first layout. iOS and Android only. |
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
 | `showsVerticalScrollIndicator` | `boolean` | `true` | |
 | `stickyHeaderIndices` | `number[]` | | Indices of the items that stick to the top of the list, as in a `ScrollView`. See [Sticky headers](#sticky-headers). |
@@ -152,7 +153,7 @@ The [`example`](example) folder has an Expo app with six lists. Each list is one
 
 | Example | What it tests |
 | --- | --- |
-| Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `scrollToIndex` to the end. |
+| Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `initialScrollIndex` opens it at the end. |
 | Feed | 5,000 posts with text of different lengths, network images in 40% of the posts and a like button. |
 | Photos | 12,000 network photos in rows of three, with a header for each month. The list has one column, so each item is a row of photos. |
 | Contacts | 20,000 short rows with a `Switch`, and a sticky header for each letter. Many items fit on the screen, so each frame needs more new items. |

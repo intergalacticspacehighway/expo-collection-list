@@ -32,6 +32,10 @@ public class ExpoCollectionListModule: Module {
         view.controller.setScrollEventThrottle(throttle ?? 0)
       }
 
+      Prop("initialScrollIndex") { (view: CollectionListView, index: Int?) in
+        view.controller.setInitialScrollIndex(index ?? -1)
+      }
+
       Prop("stickyHeaderIndices") { (view: CollectionListView, indices: [Int]?) in
         view.controller.setStickyHeaderIndices((indices ?? []).map { NSNumber(value: $0) })
       }

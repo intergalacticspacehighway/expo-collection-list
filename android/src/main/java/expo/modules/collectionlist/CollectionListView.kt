@@ -75,6 +75,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // can change height after the scroll, so the list moves to it again after each update.
   private var scrollTargetIndex = -1
 
+  // The `initialScrollIndex` prop, or -1, and whether the list went to it.
+  private var initialScrollIndex = -1
+  private var didApplyInitialScrollIndex = false
+
   // Scroll events, as in a React Native `ScrollView`.
   private var scrollEventThrottle = 0
   private var lastScrollEventTime = 0L
@@ -86,6 +90,9 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   // `requestLayout` can run in the superclass constructor, before the fields above exist.
   private var isInitialized = false
+  // True while `applyUpdates` runs. It lays out the RecyclerView itself, so the layout requests that
+  // it causes must not schedule another update.
+  private var isApplyingUpdates = false
 
   // Applies updates in the frame that requested them, before it draws.
   private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
@@ -172,6 +179,29 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     prerenderRatio = max(0f, ratio)
   }
 
+  fun setInitialScrollIndex(index: Int) {
+    // As in a `FlatList`, the list uses the value only for its first layout.
+    initialScrollIndex = index
+  }
+
+  /**
+   * Goes to `initialScrollIndex` before the first layout that has items. Props can arrive in any
+   * order, so this runs at layout time, after all of them. The item is the scroll target, so the
+   * list stays at it while measured heights replace the estimates.
+   */
+  private fun applyInitialScrollIndexIfNeeded() {
+    if (didApplyInitialScrollIndex || itemCount == 0) {
+      return
+    }
+    didApplyInitialScrollIndex = true
+    if (initialScrollIndex < 0) {
+      return
+    }
+    val target = min(initialScrollIndex, itemCount - 1)
+    scrollTargetIndex = target
+    layoutManager.scrollToPositionWithOffset(target, 0)
+  }
+
   fun setScrollEventThrottle(throttle: Int) {
     scrollEventThrottle = throttle
   }
@@ -239,7 +269,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
     cellsByIndex[index] = cell
     if (index < itemCount) {
-      setMeasuredHeight(index, cell.height)
+      setMeasuredHeight(index, measuredHeightOf(cell))
       if (index == layoutManager.pinnedIndex) {
         layoutManager.stickyContainer?.host(cell)
       } else {
@@ -263,6 +293,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   }
 
   // MARK: - Heights
+
+  /**
+   * The height of a cell, or -1 if Fabric has not laid it out yet. A cell mounts before its layout,
+   * so its height is 0 until then. Recording that 0 would make the estimate for the other items 0,
+   * and the RecyclerView would then lay out every item to fill the screen. `onSizeChanged` records
+   * the real height after the layout.
+   */
+  private fun measuredHeightOf(cell: CollectionListCellView): Int = if (cell.isLaidOut) cell.height else -1
 
   /** Returns true if the height changed. */
   private fun setMeasuredHeight(index: Int, height: Int): Boolean {
@@ -307,7 +345,9 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   override fun requestLayout() {
     super.requestLayout()
-    scheduleUpdate()
+    if (!isApplyingUpdates) {
+      scheduleUpdate()
+    }
   }
 
   override fun onAttachedToWindow() {
@@ -336,14 +376,24 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       return
     }
     needsLayout = false
+    isApplyingUpdates = true
+    try {
+      applyPendingUpdates()
+    } finally {
+      isApplyingUpdates = false
+    }
+    updateRenderRange()
+  }
 
+  private fun applyPendingUpdates() {
+    applyInitialScrollIndexIfNeeded()
     val changedIndices = HashSet<Int>()
     if (needsRemapCells) {
       needsRemapCells = false
       cellsByIndex.clear()
       for (cell in reactChildren) {
         val index = cell.itemIndex
-        if (index in 0 until itemCount && setMeasuredHeight(index, cell.height)) {
+        if (index in 0 until itemCount && setMeasuredHeight(index, measuredHeightOf(cell))) {
           changedIndices.add(index)
         }
         mapCell(cell)
@@ -352,18 +402,20 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     } else {
       for (cell in resizedCells) {
         val index = cell.itemIndex
-        if (cellsByIndex[index] === cell && setMeasuredHeight(index, cell.height)) {
+        if (cellsByIndex[index] === cell && setMeasuredHeight(index, measuredHeightOf(cell))) {
           changedIndices.add(index)
         }
       }
       resizedCells.clear()
     }
 
-    if (scrollTargetIndex in 0 until itemCount) {
-      // The scroll target replaces the anchor.
-      layoutManager.scrollToPositionWithOffset(scrollTargetIndex, 0)
-    } else if (changedIndices.isNotEmpty() || needsReloadData) {
-      keepAnchor(changedIndices)
+    if (changedIndices.isNotEmpty() || needsReloadData) {
+      if (scrollTargetIndex in 0 until itemCount) {
+        // The scroll target replaces the anchor.
+        layoutManager.scrollToPositionWithOffset(scrollTargetIndex, 0)
+      } else {
+        keepAnchor(changedIndices)
+      }
     }
     if (needsReloadData) {
       needsReloadData = false
@@ -381,7 +433,6 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     if (width > 0 && height > 0) {
       measureAndLayout()
     }
-    updateRenderRange()
   }
 
   private fun keepAnchor(changedIndices: Set<Int>) {
@@ -443,6 +494,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
    */
   internal fun updateRenderRange() {
     if (itemCount == 0 || !isAttachedToWindow || recyclerView.height <= 0) {
+      return
+    }
+    if (!didApplyInitialScrollIndex) {
+      // The first layout goes to `initialScrollIndex`. Do not request the items at the top before it.
       return
     }
     val first = layoutManager.findFirstVisibleItemPosition()
@@ -698,6 +753,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
 
     override fun onLayoutChildren(recycler: RecyclerView.Recycler, state: RecyclerView.State) {
+      applyInitialScrollIndexIfNeeded()
       if (state.didStructureChange() || state.itemCount == 0) {
         // Positions changed. The pinned item is created again for its new position.
         removeSticky(recycler)

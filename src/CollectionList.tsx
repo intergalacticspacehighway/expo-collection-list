@@ -47,6 +47,12 @@ export type CollectionListProps<T> = {
   estimatedItemSize?: number;
   /** Number of items to render before native asks for items. Default: 10. */
   initialNumToRender?: number;
+  /**
+   * Index of the item to show at the top of the list when it first shows, as in a `FlatList`. The
+   * first render starts at this item, so the list does not render the top of the data first. The
+   * list uses the value only for its first layout. iOS and Android only.
+   */
+  initialScrollIndex?: number;
   /** Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1. */
   prerenderRatio?: number;
   showsVerticalScrollIndicator?: boolean;
@@ -93,6 +99,7 @@ type NativeListProps = ViewProps &
     itemCount: number;
     estimatedItemSize?: number;
     prerenderRatio?: number;
+    initialScrollIndex?: number;
     showsVerticalScrollIndicator?: boolean;
     stickyHeaderIndices?: readonly number[];
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
@@ -148,6 +155,25 @@ function largestBelow(sorted: readonly number[], value: number): number {
   return low > 0 ? sorted[low - 1] : -1;
 }
 
+/**
+ * The first rendered range: `initialNumToRender` items from `initialScrollIndex`. Near the end of
+ * the data, the list cannot scroll the item to the top, so the range moves up to keep the same
+ * number of items.
+ */
+function initialRange(
+  itemCount: number,
+  initialNumToRender: number,
+  initialScrollIndex: number | undefined
+): RenderRange {
+  const count = Math.max(1, initialNumToRender);
+  if (initialScrollIndex == null || initialScrollIndex <= 0 || itemCount === 0) {
+    return { first: 0, last: count - 1 };
+  }
+  const index = Math.min(initialScrollIndex, itemCount - 1);
+  const first = Math.max(0, Math.min(index, itemCount - count));
+  return { first, last: first + count - 1 };
+}
+
 function isSameRange(a: RenderRange, b: RenderRange): boolean {
   return a.first === b.first && a.last === b.last;
 }
@@ -199,6 +225,7 @@ export default function CollectionList<T>({
   keyExtractor,
   estimatedItemSize = 50,
   initialNumToRender = 10,
+  initialScrollIndex,
   prerenderRatio,
   showsVerticalScrollIndicator,
   stickyHeaderIndices,
@@ -215,10 +242,9 @@ export default function CollectionList<T>({
   const nativeRef = useRef<NativeListMethods>(null);
   const flatListRef = useRef<FlatList<T>>(null);
 
-  const [range, setRange] = useState<RenderRange>(() => ({
-    first: 0,
-    last: Math.max(0, initialNumToRender - 1),
-  }));
+  const [range, setRange] = useState<RenderRange>(() =>
+    initialRange(data.length, initialNumToRender, initialScrollIndex)
+  );
 
   useImperativeHandle(ref, () => {
     const getScrollableNode = () => nativeRef.current?.getNativeRef() ?? null;
@@ -318,6 +344,7 @@ export default function CollectionList<T>({
     <NativeList
       {...scrollEventProps}
       estimatedItemSize={estimatedItemSize}
+      initialScrollIndex={initialScrollIndex}
       itemCount={itemCount}
       onRenderRangeChange={handleRenderRangeChange}
       prerenderRatio={prerenderRatio}
