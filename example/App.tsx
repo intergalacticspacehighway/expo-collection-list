@@ -10,6 +10,7 @@ import { FormExample } from './examples/FormExample';
 import { PhotosExample } from './examples/PhotosExample';
 import { ScrollEventsExample } from './examples/ScrollEventsExample';
 import { StoreExample } from './examples/StoreExample';
+import { isStatsEnabled, setStatsEnabled, StatsOverlay } from './examples/stats';
 
 const EXAMPLES = {
   chat: {
@@ -63,6 +64,7 @@ function exampleFromUrl(url: string | null | undefined): ExampleKey | null {
 
 export default function App() {
   const [current, setCurrent] = useState<ExampleKey | null>(null);
+  const [stats, setStats] = useState(isStatsEnabled);
 
   useEffect(() => {
     Linking.getInitialURL().then((url) => {
@@ -85,6 +87,7 @@ export default function App() {
     return (
       <SafeAreaProvider>
         <Component onBack={() => setCurrent(null)} />
+        {stats ? <StatsOverlay /> : null}
         <StatusBar
           style={
             current === 'chat' || current === 'photos' || current === 'scroll' ? 'light' : 'dark'
@@ -104,11 +107,21 @@ export default function App() {
             <Pressable
               key={key}
               onPress={() => setCurrent(key)}
-              style={({ pressed }) => [styles.card, pressed && styles.pressed]}>
+              style={({ pressed }) => [styles.card, pressed && styles.pressed]}
+              testID={`open-${key}`}>
               <Text style={styles.cardTitle}>{EXAMPLES[key].title}</Text>
               <Text style={styles.cardText}>{EXAMPLES[key].description}</Text>
             </Pressable>
           ))}
+          <Pressable
+            onPress={() => {
+              setStatsEnabled(!stats);
+              setStats(!stats);
+            }}
+            style={({ pressed }) => [styles.statsRow, pressed && styles.pressed]}
+            testID="toggle-stats">
+            <Text style={styles.statsText}>{`Item counters: ${stats ? 'on' : 'off'}`}</Text>
+          </Pressable>
         </ScrollView>
       </SafeAreaView>
       <StatusBar style="dark" />
@@ -125,4 +138,6 @@ const styles = StyleSheet.create({
   pressed: { opacity: 0.6 },
   cardTitle: { fontSize: 18, fontWeight: '700' },
   cardText: { fontSize: 14, color: '#555', marginTop: 4 },
+  statsRow: { alignSelf: 'center', padding: 8 },
+  statsText: { fontSize: 13, color: '#888' },
 });

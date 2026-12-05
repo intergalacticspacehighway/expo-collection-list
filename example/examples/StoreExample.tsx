@@ -159,6 +159,7 @@ export function StoreExample({ onBack }: { onBack: () => void }) {
         ref={listRef}
         renderItem={renderItem}
         style={styles.list}
+        testID="list"
       />
     </View>
   );

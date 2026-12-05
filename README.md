@@ -149,7 +149,7 @@ The [Contacts example](example/examples/ContactsExample.tsx) pins a header for e
 
 ## Example app
 
-The [`example`](example) folder has an Expo app with six lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
+The [`example`](example) folder has an Expo app with seven lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
 
 | Example | What it tests |
 | --- | --- |
@@ -170,6 +170,34 @@ npx expo run:android   # or: npx expo run:android --variant release
 ```
 
 The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form`, `store` or `scroll`).
+
+## Tests
+
+The example app has end-to-end tests in [`example/e2e`](example/e2e). They use the [e2e](https://e2e.com) test runner, which drives an iOS simulator or an Android device or emulator through agent-device. The tests use only locators (test IDs, text and element positions), so they need no AI model and no API key. Run them before and after a change, to find regressions.
+
+| File | What it checks |
+| --- | --- |
+| `chat.e2e.ts` | Chat opens with the newest message at the bottom of the list. The bubbles have a height and do not overlap, at open, after scrolls to older messages, and after a jump to the top and back to the end. Fewer than 100 items are mounted after the open. |
+| `contacts.e2e.ts` | The "A" header stays pinned at the top of the list while the list scrolls. After **End**, "Z" is pinned. After **Top**, "A" shows again with its full height. Fewer than 100 items are mounted after the open. |
+| `examples.e2e.ts` | Each example opens, scrolls and goes back to the home screen. |
+| `android-perf.e2e.ts` | Android only. With adb, after Chat or Contacts opens: the app has fewer than 1,000 views (each RecyclerView item is a view), and the idle list draws no more than 2 frames in 2 seconds. |
+
+To count the mounted items, the tests turn on the **Item counters** switch at the bottom of the home screen. The examples then show the counters at the bottom of the screen.
+
+Build a Release app and install it first. The tests use the installed app and do not build it.
+
+```sh
+cd example
+npx expo run:ios --configuration Release   # or: npx expo run:android --variant release
+npm run e2e:ios                            # or: npm run e2e:android
+```
+
+- Each platform runs on one device. With more than one booted device, set `E2E_IOS_DEVICE` (a simulator name or UDID) or `E2E_ANDROID_DEVICE` (a serial, such as `emulator-5554`).
+- If the build has a different app ID than `app.json`, set `E2E_IOS_BUNDLE_ID` or `E2E_ANDROID_PACKAGE`.
+- `npx e2e doctor` checks the setup. Results and a trace for each failure go to `example/.e2e`.
+- Do not install two apps with the `expo.modules.collectionlist.example` URL scheme on one device.
+
+The tests do not check frame drops, blank items during fast scrolls, or the look of the items (no screenshot comparison). The iOS tests do not count native cells.
 
 ## Performance
 

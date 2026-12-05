@@ -28,7 +28,7 @@ export function Header({ title, subtitle, onBack, listRef, count, dark }: Header
   return (
     <SafeAreaView edges={['top']} style={dark ? styles.dark : styles.light}>
       <View style={styles.header}>
-        <Pressable onPress={onBack} hitSlop={8}>
+        <Pressable hitSlop={8} onPress={onBack} testID="back">
           <Text style={[styles.back, { color }]}>‹</Text>
         </Pressable>
         <View style={styles.titleBox}>
@@ -38,13 +38,15 @@ export function Header({ title, subtitle, onBack, listRef, count, dark }: Header
         <Pressable
           hitSlop={6}
           onPress={() => listRef.current?.scrollToIndex({ index: 0, animated: true })}
-          style={styles.button}>
+          style={styles.button}
+          testID="scroll-top">
           <Text style={[styles.buttonText, { color }]}>Top</Text>
         </Pressable>
         <Pressable
           hitSlop={6}
           onPress={() => listRef.current?.scrollToIndex({ index: count - 1, animated: true })}
-          style={styles.button}>
+          style={styles.button}
+          testID="scroll-end">
           <Text style={[styles.buttonText, { color }]}>End</Text>
         </Pressable>
       </View>

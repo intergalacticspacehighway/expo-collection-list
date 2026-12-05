@@ -153,7 +153,7 @@ export function ScrollEventsExample({ onBack }: { onBack: () => void }) {
       <SafeAreaView edges={['top']} style={styles.headerSafeArea}>
         <Animated.View style={[styles.header, headerStyle]}>
           <View style={styles.headerBar}>
-            <Pressable hitSlop={8} onPress={onBack}>
+            <Pressable hitSlop={8} onPress={onBack} testID="back">
               <Text style={styles.back}>‹</Text>
             </Pressable>
             <Text style={styles.smallTitle}>
@@ -186,6 +186,7 @@ export function ScrollEventsExample({ onBack }: { onBack: () => void }) {
           ref={listRef}
           renderItem={renderItem}
           style={styles.list}
+          testID="list"
         />
       ) : (
         <CollectionList
@@ -197,6 +198,7 @@ export function ScrollEventsExample({ onBack }: { onBack: () => void }) {
           renderItem={renderItem}
           scrollEventThrottle={16}
           style={styles.list}
+          testID="list"
         />
       )}
       <SafeAreaView edges={['bottom']} style={styles.log}>

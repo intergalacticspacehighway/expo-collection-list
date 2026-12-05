@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { createChat, MESSAGE_COUNT, type ChatItem, type Message } from './chat';
+import { countItems } from './stats';
 
 const COLORS = {
   header: '#075E54',
@@ -26,6 +27,7 @@ const MessageBubble = memo(function MessageBubble({ message }: { message: Messag
   return (
     <View style={[styles.row, outgoing ? styles.rowOutgoing : styles.rowIncoming]}>
       <View
+        testID="chat-bubble"
         style={[
           styles.bubble,
           outgoing ? styles.bubbleOutgoing : styles.bubbleIncoming,
@@ -87,9 +89,11 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
     listRef.current?.scrollToIndex({ index: 0, animated: false });
   }, []);
 
-  const renderItem = useCallback(
-    ({ item }: { item: ChatItem }) =>
-      item.type === 'date' ? <DateChip label={item.label} /> : <MessageBubble message={item} />,
+  const renderItem = useMemo(
+    () =>
+      countItems(({ item }: { item: ChatItem }) =>
+        item.type === 'date' ? <DateChip label={item.label} /> : <MessageBubble message={item} />
+      ),
     []
   );
 
@@ -97,7 +101,7 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
     <View style={styles.container}>
       <SafeAreaView edges={['top']} style={styles.headerSafe}>
         <View style={styles.header}>
-          <Pressable onPress={onBack} hitSlop={8}>
+          <Pressable onPress={onBack} hitSlop={8} testID="back">
             <Text style={styles.back}>‹</Text>
           </Pressable>
           <View style={styles.avatar}>
@@ -109,7 +113,11 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
               {MESSAGE_COUNT.toLocaleString()} messages · CollectionList
             </Text>
           </View>
-          <Pressable onPress={scrollToOldest} hitSlop={8} style={styles.headerButton}>
+          <Pressable
+            onPress={scrollToOldest}
+            hitSlop={8}
+            style={styles.headerButton}
+            testID="scroll-top">
             <Text style={styles.headerButtonText}>Top</Text>
           </Pressable>
         </View>
@@ -125,9 +133,10 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
         // A chat opens at the newest message. The list is not inverted, so it starts at the end.
         initialScrollIndex={data.length - 1}
         style={styles.list}
+        testID="list"
       />
 
-      <Pressable onPress={() => scrollToLatest(true)} style={styles.fab}>
+      <Pressable onPress={() => scrollToLatest(true)} style={styles.fab} testID="scroll-end">
         <Text style={styles.fabText}>⌄</Text>
       </Pressable>
 

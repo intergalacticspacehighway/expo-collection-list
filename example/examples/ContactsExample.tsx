@@ -1,8 +1,9 @@
 import { CollectionList, type CollectionListMethods } from 'expo-collection-list';
-import { memo, useCallback, useMemo, useRef } from 'react';
+import { memo, useMemo, useRef } from 'react';
 import { StyleSheet, Switch, Text, View } from 'react-native';
 
 import { Header, pick, random } from './shared';
+import { countItems } from './stats';
 
 const CONTACT_COUNT = 20_000;
 
@@ -99,12 +100,16 @@ export function ContactsExample({ onBack }: { onBack: () => void }) {
     [data]
   );
   const listRef = useRef<CollectionListMethods>(null);
-  const renderItem = useCallback(
-    ({ item }: { item: ContactRow }) =>
-      item.type === 'letter' ? (
-        <Text style={styles.letter}>{item.letter}</Text>
-      ) : (
-        <ContactItem item={item} />
+  const renderItem = useMemo(
+    () =>
+      countItems(({ item }: { item: ContactRow }) =>
+        item.type === 'letter' ? (
+          <Text style={styles.letter} testID={`letter-${item.letter}`}>
+            {item.letter}
+          </Text>
+        ) : (
+          <ContactItem item={item} />
+        )
       ),
     []
   );
@@ -125,6 +130,7 @@ export function ContactsExample({ onBack }: { onBack: () => void }) {
         renderItem={renderItem}
         stickyHeaderIndices={stickyHeaderIndices}
         style={styles.list}
+        testID="list"
       />
     </View>
   );
