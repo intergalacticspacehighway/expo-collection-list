@@ -38,6 +38,10 @@ class ExpoCollectionListModule : Module() {
         view.setScrollEventThrottle(throttle ?: 0)
       }
 
+      Prop("stickyHeaderIndices") { view: CollectionListView, indices: List<Int>? ->
+        view.setStickyHeaderIndices(indices ?: emptyList())
+      }
+
       Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->
         view.setShowsVerticalScrollIndicator(shows ?: true)
       }

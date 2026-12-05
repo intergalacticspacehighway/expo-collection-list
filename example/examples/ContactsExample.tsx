@@ -85,9 +85,13 @@ const ContactItem = memo(function ContactItem({
   );
 });
 
-/** A long list of short rows: 20,000 contacts with a header for each letter. */
+/** A long list of short rows: 20,000 contacts with a sticky header for each letter. */
 export function ContactsExample({ onBack }: { onBack: () => void }) {
   const data = useMemo(() => createRows(CONTACT_COUNT), []);
+  const stickyHeaderIndices = useMemo(
+    () => data.flatMap((row, index) => (row.type === 'letter' ? [index] : [])),
+    [data]
+  );
   const listRef = useRef<CollectionListMethods>(null);
   const renderItem = useCallback(
     ({ item }: { item: ContactRow }) =>
@@ -104,7 +108,7 @@ export function ContactsExample({ onBack }: { onBack: () => void }) {
         count={data.length}
         listRef={listRef}
         onBack={onBack}
-        subtitle={`${CONTACT_COUNT.toLocaleString()} contacts · short rows with a switch`}
+        subtitle={`${CONTACT_COUNT.toLocaleString()} contacts · sticky letter headers`}
         title="Contacts"
       />
       <CollectionList
@@ -113,6 +117,7 @@ export function ContactsExample({ onBack }: { onBack: () => void }) {
         initialNumToRender={20}
         ref={listRef}
         renderItem={renderItem}
+        stickyHeaderIndices={stickyHeaderIndices}
         style={styles.list}
       />
     </View>

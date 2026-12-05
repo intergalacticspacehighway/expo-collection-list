@@ -176,6 +176,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     scrollEventThrottle = throttle
   }
 
+  fun setStickyHeaderIndices(indices: List<Int>) {
+    val sorted = indices.filter { it >= 0 }.distinct().sorted().toIntArray()
+    if (!sorted.contentEquals(layoutManager.stickyIndices)) {
+      layoutManager.stickyIndices = sorted
+      recyclerView.requestLayout()
+    }
+  }
+
   fun setShowsVerticalScrollIndicator(shows: Boolean) {
     recyclerView.isVerticalScrollBarEnabled = shows
   }
@@ -232,10 +240,21 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     cellsByIndex[index] = cell
     if (index < itemCount) {
       setMeasuredHeight(index, cell.height)
-      val holder = recyclerView.findViewHolderForAdapterPosition(index) as? Holder
-      holder?.container?.host(cell)
+      if (index == layoutManager.pinnedIndex) {
+        layoutManager.stickyContainer?.host(cell)
+      } else {
+        val holder = recyclerView.findViewHolderForAdapterPosition(index) as? Holder
+        holder?.container?.host(cell)
+      }
     }
   }
+
+  /**
+   * The cell that a RecyclerView item hosts. The pinned sticky item has two RecyclerView items: the
+   * pinned one hosts the cell, and the one in the list keeps only the height of the item.
+   */
+  private fun cellForContainer(container: ItemContainer, index: Int): CollectionListCellView? =
+    if (index == layoutManager.pinnedIndex && !container.isSticky) null else cellsByIndex[index]
 
   private fun cellsDidChange() {
     lastSyncRequest = null
@@ -353,6 +372,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       for (index in changedIndices) {
         recyclerView.findViewHolderForAdapterPosition(index)?.itemView?.requestLayout()
       }
+      if (layoutManager.pinnedIndex in changedIndices) {
+        // The item in the list for the pinned index can be far above, so lay out the pinned item.
+        recyclerView.requestLayout()
+      }
     }
 
     if (width > 0 && height > 0) {
@@ -362,7 +385,12 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   }
 
   private fun keepAnchor(changedIndices: Set<Int>) {
+    // The pinned sticky item is the last child. It is not in the order of the list.
+    val childCount = layoutManager.listChildCount
     if (lastScrollDy >= 0 || recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+      if (childCount == 0) {
+        return
+      }
       val child = recyclerView.getChildAt(0) ?: return
       val position = recyclerView.getChildAdapterPosition(child)
       if (position != RecyclerView.NO_POSITION) {
@@ -370,14 +398,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       }
       return
     }
-    for (childIndex in 0 until recyclerView.childCount) {
+    for (childIndex in 0 until childCount) {
       val child = recyclerView.getChildAt(childIndex)
       val position = recyclerView.getChildAdapterPosition(child)
       if (position == RecyclerView.NO_POSITION || position in changedIndices) {
         continue
       }
       val top = layoutManager.getDecoratedTop(child)
-      if (top >= recyclerView.paddingTop || childIndex == recyclerView.childCount - 1) {
+      if (top >= recyclerView.paddingTop || childIndex == childCount - 1) {
         layoutManager.scrollToPositionWithOffset(position, top - recyclerView.paddingTop)
         return
       }
@@ -437,8 +465,16 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val distance = recyclerView.height * prerenderRatio
     val prerender = extendRange(first, last, distance)
     val minimum = extendRange(first, last, distance / 2)
-    val mountedFirst = cellsByIndex.firstKey()
-    val mountedLast = cellsByIndex.lastKey()
+    // The run of mounted items that contains the visible items. JavaScript also renders the sticky
+    // item above its range, which can be far from the other items, so the run does not include it.
+    var mountedFirst = first
+    while (cellsByIndex.containsKey(mountedFirst - 1)) {
+      mountedFirst--
+    }
+    var mountedLast = last
+    while (cellsByIndex.containsKey(mountedLast + 1)) {
+      mountedLast++
+    }
     val needsMore = mountedFirst > minimum.first || mountedLast < minimum.last
     val mountedSize = mountedLast - mountedFirst + 1
     val prerenderSize = prerender.last - prerender.first + 1
@@ -616,12 +652,164 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   // MARK: - RecyclerView
 
+  /**
+   * A `LinearLayoutManager` that pins sticky items, as `StickyHeadersLinearLayoutManager` (Doist)
+   * does.
+   *
+   * The pinned item is a second RecyclerView item for the same position, added as the last child,
+   * so it draws above the other items and receives touches first. A drag on it still scrolls the
+   * list. It is detached while `LinearLayoutManager` lays out, scrolls and finds items, so that
+   * `LinearLayoutManager` sees only the items in list order. The RecyclerView ignores it, so it is
+   * not scrapped or recycled with the other items.
+   */
   private inner class ListLayoutManager(context: Context) : LinearLayoutManager(context) {
+    var stickyIndices = IntArray(0)
+    // The pinned sticky item, or -1.
+    var pinnedIndex = -1
+      private set
+    var stickyContainer: ItemContainer? = null
+      private set
+
+    /** The number of children in list order, without the pinned item. */
+    val listChildCount: Int
+      get() {
+        val sticky = stickyContainer
+        return if (sticky != null && sticky.parent != null) childCount - 1 else childCount
+      }
+
     override fun supportsPredictiveItemAnimations(): Boolean = false
 
     override fun onLayoutCompleted(state: RecyclerView.State?) {
       super.onLayoutCompleted(state)
       updateRenderRange()
+    }
+
+    private inline fun <T> withoutSticky(block: () -> T): T {
+      val sticky = stickyContainer
+      if (sticky == null || sticky.parent == null) {
+        return block()
+      }
+      detachView(sticky)
+      try {
+        return block()
+      } finally {
+        attachView(sticky)
+      }
+    }
+
+    override fun onLayoutChildren(recycler: RecyclerView.Recycler, state: RecyclerView.State) {
+      if (state.didStructureChange() || state.itemCount == 0) {
+        // Positions changed. The pinned item is created again for its new position.
+        removeSticky(recycler)
+      }
+      withoutSticky { super.onLayoutChildren(recycler, state) }
+      if (!state.isPreLayout) {
+        updateSticky(recycler, state)
+      }
+    }
+
+    override fun scrollVerticallyBy(dy: Int, recycler: RecyclerView.Recycler, state: RecyclerView.State): Int {
+      val scrolled = withoutSticky { super.scrollVerticallyBy(dy, recycler, state) }
+      updateSticky(recycler, state)
+      return scrolled
+    }
+
+    override fun findFirstVisibleItemPosition(): Int = withoutSticky { super.findFirstVisibleItemPosition() }
+
+    override fun findLastVisibleItemPosition(): Int = withoutSticky { super.findLastVisibleItemPosition() }
+
+    override fun findFirstCompletelyVisibleItemPosition(): Int =
+      withoutSticky { super.findFirstCompletelyVisibleItemPosition() }
+
+    override fun findLastCompletelyVisibleItemPosition(): Int =
+      withoutSticky { super.findLastCompletelyVisibleItemPosition() }
+
+    override fun computeVerticalScrollOffset(state: RecyclerView.State): Int =
+      withoutSticky { super.computeVerticalScrollOffset(state) }
+
+    override fun computeVerticalScrollExtent(state: RecyclerView.State): Int =
+      withoutSticky { super.computeVerticalScrollExtent(state) }
+
+    override fun computeVerticalScrollRange(state: RecyclerView.State): Int =
+      withoutSticky { super.computeVerticalScrollRange(state) }
+
+    /**
+     * Returns the sticky item to pin: the last sticky item at or above the item at the top of the
+     * list, or -1.
+     */
+    private fun findPinnedIndex(state: RecyclerView.State): Int {
+      if (stickyIndices.isEmpty() || state.itemCount == 0) {
+        return -1
+      }
+      var topPosition = RecyclerView.NO_POSITION
+      for (childIndex in 0 until listChildCount) {
+        val child = getChildAt(childIndex) ?: continue
+        if (getDecoratedBottom(child) > paddingTop) {
+          topPosition = getPosition(child)
+          break
+        }
+      }
+      if (topPosition == RecyclerView.NO_POSITION) {
+        return -1
+      }
+      // The last sticky index that is not after `topPosition`.
+      var low = 0
+      var high = stickyIndices.size
+      while (low < high) {
+        val middle = (low + high) / 2
+        if (stickyIndices[middle] <= topPosition) low = middle + 1 else high = middle
+      }
+      val index = if (low > 0) stickyIndices[low - 1] else -1
+      return if (index < state.itemCount) index else -1
+    }
+
+    private fun updateSticky(recycler: RecyclerView.Recycler, state: RecyclerView.State) {
+      val index = findPinnedIndex(state)
+      if (index != pinnedIndex) {
+        removeSticky(recycler)
+      }
+      if (index < 0) {
+        return
+      }
+      var sticky = stickyContainer
+      if (sticky == null) {
+        // Set first, so that binding the item in the list for this index does not take the cell.
+        pinnedIndex = index
+        sticky = recycler.getViewForPosition(index) as ItemContainer
+        addView(sticky)
+        ignoreView(sticky)
+        sticky.isSticky = true
+        stickyContainer = sticky
+        sticky.host(cellsByIndex[index])
+      }
+      // The container takes the height of its item, which can change without a change of the
+      // measure specs. Measure it again each time.
+      sticky.forceLayout()
+      measureChildWithMargins(sticky, 0, 0)
+      val height = getDecoratedMeasuredHeight(sticky)
+      // The next sticky item pushes the pinned item up.
+      var top = paddingTop
+      val next = stickyIndices.firstOrNull { it > index } ?: -1
+      if (next >= 0) {
+        findViewByPosition(next)?.let { top = min(top, getDecoratedTop(it) - height) }
+      }
+      layoutDecoratedWithMargins(sticky, paddingLeft, top, width - paddingRight, top + height)
+    }
+
+    private fun removeSticky(recycler: RecyclerView.Recycler) {
+      val sticky = stickyContainer ?: return
+      val index = pinnedIndex
+      stickyContainer = null
+      pinnedIndex = -1
+      sticky.isSticky = false
+      stopIgnoringView(sticky)
+      if (sticky.parent == null) {
+        attachView(sticky)
+      }
+      removeAndRecycleView(sticky, recycler)
+      // The item in the list takes the cell back.
+      val cell = cellsByIndex[index] ?: return
+      (findViewByPosition(index) as? ItemContainer)?.host(cell)
     }
   }
 
@@ -631,6 +819,8 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
    */
   internal inner class ItemContainer(context: Context) : ViewGroup(context) {
     var index = -1
+    // True for the item that the layout manager pins at the top.
+    var isSticky = false
 
     fun host(cell: CollectionListCellView?) {
       val current = if (childCount > 0) getChildAt(0) else null
@@ -674,14 +864,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
       holder.container.index = position
-      holder.container.host(cellsByIndex[position])
+      holder.container.host(cellForContainer(holder.container, position))
     }
 
     // RecyclerView can bind a holder ahead of time (prefetch) and attach it later without binding it
     // again. The cell of its item can mount in between, so the holder takes it when it attaches.
     override fun onViewAttachedToWindow(holder: Holder) {
       val index = holder.container.index
-      holder.container.host(cellsByIndex[index])
+      holder.container.host(cellForContainer(holder.container, index))
     }
 
     override fun onViewRecycled(holder: Holder) {

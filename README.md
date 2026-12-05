@@ -67,6 +67,7 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `initialNumToRender` | `number` | `10` | Items to render before the list asks for items. |
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
 | `showsVerticalScrollIndicator` | `boolean` | `true` | |
+| `stickyHeaderIndices` | `number[]` | | Indices of the items that stick to the top of the list, as in a `ScrollView`. See [Sticky headers](#sticky-headers). |
 | `onScroll` | `(event) => void` | | Called for each scroll. The event is the same as a `ScrollView` scroll event (`contentOffset`, `contentSize`, `layoutMeasurement`, `contentInset`, `zoomScale`). It can also be a Reanimated scroll handler (see [Scroll events](#scroll-events)). |
 | `onScrollBeginDrag` | `(event) => void` | | Called when the user starts to drag the list. |
 | `onScrollEndDrag` | `(event) => void` | | Called when the user stops dragging the list. The event also has `velocity`. |
@@ -115,6 +116,26 @@ function List() {
 
 The [Scroll events example](example/examples/ScrollEventsExample.tsx) uses Reanimated and the JavaScript props, and shows each event in a log.
 
+### Sticky headers
+
+`stickyHeaderIndices` pins items to the top of the list, as in a `ScrollView`. When the list scrolls past a sticky item, the item stays at the top. The next sticky item pushes it up.
+
+```tsx
+const stickyHeaderIndices = rows.flatMap((row, index) => (row.type === 'letter' ? [index] : []));
+
+<CollectionList data={rows} renderItem={renderItem} stickyHeaderIndices={stickyHeaderIndices} />;
+```
+
+Each platform pins the item in its native layout, so the pinned item moves in the same frame as the scroll:
+
+- **iOS:** the custom `UICollectionViewLayout` moves the attributes of the pinned item to the top of the visible rect, as `UICollectionViewFlowLayout` does with `sectionHeadersPinToVisibleBounds`.
+- **Android:** the `LinearLayoutManager` adds a second `RecyclerView` item for the pinned index and lays it out at the top, as `StickyHeadersLinearLayoutManager` (Doist) does. The pinned item is a child of the `RecyclerView`, so a drag that starts on it scrolls the list.
+- **JavaScript:** the list also renders the sticky item above the rendered range, so that the pinned item is always rendered.
+
+Give a sticky item an opaque background. The items below it scroll under it.
+
+The [Contacts example](example/examples/ContactsExample.tsx) pins a header for each letter.
+
 ## How it works
 
 1. **Native side scrolls.** A `UICollectionView` (iOS) or a `RecyclerView` (Android) controls scrolling, cell reuse and item positions. It uses the measured height of each rendered item and an estimate for the other items.
@@ -134,7 +155,7 @@ The [`example`](example) folder has an Expo app with six lists. Each list is one
 | Chat | 10,000 messages that open at the newest message. Bubbles of different sizes, replies and a date header for each day. `scrollToIndex` to the end. |
 | Feed | 5,000 posts with text of different lengths, network images in 40% of the posts and a like button. |
 | Photos | 12,000 network photos in rows of three, with a header for each month. The list has one column, so each item is a row of photos. |
-| Contacts | 20,000 short rows with a `Switch`, and a header for each letter. Many items fit on the screen, so each frame needs more new items. |
+| Contacts | 20,000 short rows with a `Switch`, and a sticky header for each letter. Many items fit on the screen, so each frame needs more new items. |
 | Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
 | Scroll events | A Reanimated `useAnimatedScrollHandler` moves a header and a progress bar, and a log shows each scroll event. A button changes to the JavaScript event props. |
@@ -188,8 +209,9 @@ Measure your own items on a real device.
   - Text that you keep outside the item stays after the item scrolls far away and comes back.
   - The list does not move for the keyboard, so the keyboard can cover a focused field. Your app must make space for the keyboard.
   - When a focused field scrolls far away, its item unmounts and the keyboard closes. The field does not get `onBlur`.
-- **Scroll events:** the list does not send `onScrollToTop`, and it does not support `RefreshControl`, sticky headers or components that need a real `ScrollView` (for example, `KeyboardAwareScrollView`). On Android, the content offset and content size use the estimated height for items that are not rendered.
-- **Not tested yet:** horizontal lists, sections, sticky headers, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
+- **Scroll events:** the list does not send `onScrollToTop`, and it does not support `RefreshControl` or components that need a real `ScrollView` (for example, `KeyboardAwareScrollView`). On Android, the content offset and content size use the estimated height for items that are not rendered.
+- **Sticky headers:** `StickyHeaderComponent` and `invertStickyHeaders` are not supported. A sticky item that changes height while it is pinned is not tested.
+- **Not tested yet:** horizontal lists, sections, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
 - **`Animated.event` with `useNativeDriver`** is not tested yet.
 
 ## License

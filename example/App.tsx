@@ -29,7 +29,7 @@ const EXAMPLES = {
   },
   contacts: {
     title: 'Contacts',
-    description: '20,000 short rows with a switch, and a header for each letter.',
+    description: '20,000 short rows with a switch, and a sticky header for each letter.',
     Component: ContactsExample,
   },
   form: {

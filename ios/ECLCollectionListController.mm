@@ -141,12 +141,87 @@ enum class ECLScrollEventType {
 /*
  * A single column layout. It reads item positions from the list, which keeps
  * them as prefix sums of item heights.
+ *
+ * Sticky items are pinned as in `UICollectionViewFlowLayout` with
+ * `sectionHeadersPinToVisibleBounds`: the last sticky item whose top is above
+ * the top of the visible rect moves down to that top, above the other items,
+ * until the next sticky item pushes it up.
  */
 @interface ECLCollectionListLayout : UICollectionViewLayout
 @property (nonatomic, weak) id<ECLCollectionListLayoutSource> source;
+// Sorted, unique indices of the sticky items.
+@property (nonatomic) std::vector<NSInteger> stickyIndices;
 @end
 
-@implementation ECLCollectionListLayout
+@implementation ECLCollectionListLayout {
+  // The item that the last layout pass pinned, or -1.
+  NSInteger _pinnedIndex;
+}
+
+- (instancetype)init
+{
+  if ((self = [super init]) != nil) {
+    _pinnedIndex = -1;
+  }
+  return self;
+}
+
+/*
+ * Returns the position in `_stickyIndices` of the sticky item to pin when the
+ * top of the visible rect is at `offset`, or -1.
+ */
+- (NSInteger)_pinnedStickyPositionForOffset:(CGFloat)offset
+{
+  NSInteger count = [_source layoutItemCount];
+  NSInteger position = -1;
+  // There are few sticky items, so a binary search over their tops is enough.
+  NSInteger low = 0;
+  NSInteger high = (NSInteger)_stickyIndices.size();
+  while (low < high) {
+    NSInteger middle = (low + high) / 2;
+    NSInteger index = _stickyIndices[middle];
+    if (index < count && [_source layoutTopOfItemAtIndex:index] <= offset) {
+      position = middle;
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  if (position >= 0 && _stickyIndices[position] >= count) {
+    return -1;
+  }
+  return position;
+}
+
+- (NSInteger)_pinnedIndexForOffset:(CGFloat)offset
+{
+  NSInteger position = [self _pinnedStickyPositionForOffset:offset];
+  return position >= 0 ? _stickyIndices[position] : -1;
+}
+
+/*
+ * Moves the attributes of the pinned item to the top of the visible rect, or
+ * above the next sticky item.
+ */
+- (void)_pinAttributes:(UICollectionViewLayoutAttributes *)attributes atStickyPosition:(NSInteger)position
+{
+  CGFloat offset = [self _stickyOffset];
+  CGRect frame = attributes.frame;
+  CGFloat y = std::max(offset, frame.origin.y);
+  NSInteger count = [_source layoutItemCount];
+  if (position + 1 < (NSInteger)_stickyIndices.size() && _stickyIndices[position + 1] < count) {
+    CGFloat nextTop = [_source layoutTopOfItemAtIndex:_stickyIndices[position + 1]];
+    y = std::min(y, nextTop - frame.size.height);
+  }
+  frame.origin.y = y;
+  attributes.frame = frame;
+  attributes.zIndex = 1;
+}
+
+- (CGFloat)_stickyOffset
+{
+  return self.collectionView.bounds.origin.y + self.collectionView.adjustedContentInset.top;
+}
 
 - (CGSize)collectionViewContentSize
 {
@@ -178,6 +253,30 @@ enum class ECLScrollEventType {
     }
     [result addObject:[self _attributesForItemAtIndex:index width:width]];
   }
+  if (_stickyIndices.empty()) {
+    return result;
+  }
+  NSInteger position = [self _pinnedStickyPositionForOffset:[self _stickyOffset]];
+  _pinnedIndex = position >= 0 ? _stickyIndices[position] : -1;
+  if (position < 0) {
+    return result;
+  }
+  // The pinned item is in the visible rect, even if its own position is not.
+  UICollectionViewLayoutAttributes *pinned = nil;
+  for (UICollectionViewLayoutAttributes *attributes in result) {
+    if (attributes.indexPath.item == _pinnedIndex) {
+      pinned = attributes;
+      break;
+    }
+  }
+  if (pinned == nil) {
+    pinned = [self _attributesForItemAtIndex:_pinnedIndex width:width];
+    [result addObject:pinned];
+  }
+  [self _pinAttributes:pinned atStickyPosition:position];
+  if (!CGRectIntersectsRect(pinned.frame, rect)) {
+    [result removeObject:pinned];
+  }
   return result;
 }
 
@@ -186,12 +285,44 @@ enum class ECLScrollEventType {
   if (indexPath.item < 0 || indexPath.item >= [_source layoutItemCount]) {
     return nil;
   }
-  return [self _attributesForItemAtIndex:indexPath.item width:self.collectionView.bounds.size.width];
+  UICollectionViewLayoutAttributes *attributes =
+      [self _attributesForItemAtIndex:indexPath.item width:self.collectionView.bounds.size.width];
+  if (!_stickyIndices.empty()) {
+    NSInteger position = [self _pinnedStickyPositionForOffset:[self _stickyOffset]];
+    if (position >= 0 && _stickyIndices[position] == indexPath.item) {
+      [self _pinAttributes:attributes atStickyPosition:position];
+    }
+  }
+  return attributes;
 }
 
 - (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds
 {
-  return newBounds.size.width != self.collectionView.bounds.size.width;
+  // With sticky items, each scroll can move the pinned item.
+  return newBounds.size.width != self.collectionView.bounds.size.width || !_stickyIndices.empty();
+}
+
+- (UICollectionViewLayoutInvalidationContext *)invalidationContextForBoundsChange:(CGRect)newBounds
+{
+  UICollectionViewLayoutInvalidationContext *context = [super invalidationContextForBoundsChange:newBounds];
+  if (newBounds.size.width != self.collectionView.bounds.size.width || _stickyIndices.empty()) {
+    return context;
+  }
+  // Only the item that was pinned and the item to pin change.
+  NSInteger newPinnedIndex =
+      [self _pinnedIndexForOffset:newBounds.origin.y + self.collectionView.adjustedContentInset.top];
+  NSMutableArray<NSIndexPath *> *indexPaths = [NSMutableArray new];
+  NSInteger count = [_source layoutItemCount];
+  if (_pinnedIndex >= 0 && _pinnedIndex < count) {
+    [indexPaths addObject:[NSIndexPath indexPathForItem:_pinnedIndex inSection:0]];
+  }
+  if (newPinnedIndex >= 0 && newPinnedIndex != _pinnedIndex) {
+    [indexPaths addObject:[NSIndexPath indexPathForItem:newPinnedIndex inSection:0]];
+  }
+  if (indexPaths.count > 0) {
+    [context invalidateItemsAtIndexPaths:indexPaths];
+  }
+  return context;
 }
 
 @end
@@ -420,6 +551,24 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   } else {
     _scrollEventThrottle = seconds;
   }
+}
+
+- (void)setStickyHeaderIndices:(NSArray<NSNumber *> *)stickyHeaderIndices
+{
+  std::vector<NSInteger> indices;
+  indices.reserve(stickyHeaderIndices.count);
+  for (NSNumber *index in stickyHeaderIndices) {
+    if (index.integerValue >= 0) {
+      indices.push_back(index.integerValue);
+    }
+  }
+  std::sort(indices.begin(), indices.end());
+  indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+  if (indices == _layout.stickyIndices) {
+    return;
+  }
+  _layout.stickyIndices = indices;
+  [_layout invalidateLayout];
 }
 
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
@@ -732,12 +881,31 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   return {[self layoutIndexOfItemAtOffset:top], [self _indexOfLastItemAboveOffset:bottom]};
 }
 
-- (IndexRange)_mountedRange
+/*
+ * Returns the run of mounted items that contains `visible`, which must be
+ * mounted. JavaScript also renders the sticky item above its range, which can
+ * be far from the other items, so the run does not include it.
+ */
+- (IndexRange)_mountedRangeAround:(IndexRange)visible
 {
-  if (_cellsByIndex.empty()) {
-    return kEmptyRange;
+  NSInteger first = visible.first;
+  NSInteger last = visible.last;
+  auto it = _cellsByIndex.find(first);
+  // Map keys are sorted, so walk to adjacent keys while they are consecutive.
+  for (auto down = it; down != _cellsByIndex.begin();) {
+    --down;
+    if (down->first != first - 1) {
+      break;
+    }
+    first = down->first;
   }
-  return {_cellsByIndex.begin()->first, _cellsByIndex.rbegin()->first};
+  for (auto up = _cellsByIndex.find(last); up != _cellsByIndex.end(); ++up) {
+    if (up->first > last + 1) {
+      break;
+    }
+    last = up->first;
+  }
+  return {first, last};
 }
 
 - (BOOL)_isRangeMounted:(IndexRange)range
@@ -791,7 +959,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   IndexRange prerender = [self _rangeOfItemsFromOffset:top - prerenderDistance toOffset:bottom + prerenderDistance];
   IndexRange minimum = [self _rangeOfItemsFromOffset:top - prerenderDistance / 2
                                             toOffset:bottom + prerenderDistance / 2];
-  IndexRange mounted = [self _mountedRange];
+  IndexRange mounted = [self _mountedRangeAround:visible];
 
   BOOL needsMore = !mounted.contains(minimum);
   BOOL needsTrim = mounted.size() > 2 * prerender.size() + 4;

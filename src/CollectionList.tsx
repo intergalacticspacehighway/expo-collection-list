@@ -1,6 +1,14 @@
 import { requireNativeView } from 'expo';
 import * as React from 'react';
-import { memo, startTransition, useCallback, useImperativeHandle, useRef, useState } from 'react';
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { FlatList, Platform, StyleSheet } from 'react-native';
 import type {
   HostInstance,
@@ -42,6 +50,11 @@ export type CollectionListProps<T> = {
   /** Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1. */
   prerenderRatio?: number;
   showsVerticalScrollIndicator?: boolean;
+  /**
+   * Indices of the items that stick to the top of the list when the list scrolls past them, as in
+   * a `ScrollView`. The next sticky item pushes the current one up.
+   */
+  stickyHeaderIndices?: readonly number[];
   /** Called for each scroll, at most once in each `scrollEventThrottle` milliseconds. */
   onScroll?: (event: CollectionListScrollEvent) => void;
   /** Called when the user starts to drag the list. */
@@ -81,6 +94,7 @@ type NativeListProps = ViewProps &
     estimatedItemSize?: number;
     prerenderRatio?: number;
     showsVerticalScrollIndicator?: boolean;
+    stickyHeaderIndices?: readonly number[];
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
     ref?: React.Ref<NativeListMethods>;
   };
@@ -117,6 +131,21 @@ function mergeRange(prev: RenderRange, next: RenderRange): RenderRange {
     return first === prev.first && last === prev.last ? prev : { first, last };
   }
   return next;
+}
+
+/** Returns the largest value in `sorted` that is less than `value`, or -1. */
+function largestBelow(sorted: readonly number[], value: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (sorted[middle] < value) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low > 0 ? sorted[low - 1] : -1;
 }
 
 function isSameRange(a: RenderRange, b: RenderRange): boolean {
@@ -172,6 +201,7 @@ export default function CollectionList<T>({
   initialNumToRender = 10,
   prerenderRatio,
   showsVerticalScrollIndicator,
+  stickyHeaderIndices,
   onScroll,
   onScrollBeginDrag,
   onScrollEndDrag,
@@ -210,6 +240,14 @@ export default function CollectionList<T>({
     return host != null ? Object.assign(host, methods) : methods;
   }, []);
 
+  const sortedStickyIndices = useMemo(
+    () =>
+      stickyHeaderIndices == null || stickyHeaderIndices.length === 0
+        ? undefined
+        : [...new Set(stickyHeaderIndices)].sort((a, b) => a - b),
+    [stickyHeaderIndices]
+  );
+
   const scrollEventProps: ScrollEventProps = {
     onScroll,
     onScrollBeginDrag,
@@ -242,6 +280,7 @@ export default function CollectionList<T>({
         ref={flatListRef}
         renderItem={(info) => renderItem({ item: info.item, index: info.index })}
         showsVerticalScrollIndicator={showsVerticalScrollIndicator}
+        stickyHeaderIndices={sortedStickyIndices}
         style={style}
         testID={testID}
       />
@@ -254,7 +293,7 @@ export default function CollectionList<T>({
   const getKey = keyExtractor ?? defaultKeyExtractor;
 
   const items: React.ReactNode[] = [];
-  for (let index = first; index <= last; index++) {
+  const pushItem = (index: number) => {
     const item = data[index];
     items.push(
       <CollectionListItem
@@ -264,6 +303,15 @@ export default function CollectionList<T>({
         renderItem={renderItem}
       />
     );
+  };
+  // The sticky item above the rendered range can be pinned to the top of the list, so it is also
+  // rendered. Native ignores it when it decides which items to request.
+  const stickyAbove = sortedStickyIndices != null ? largestBelow(sortedStickyIndices, first) : -1;
+  if (stickyAbove >= 0 && stickyAbove < itemCount) {
+    pushItem(stickyAbove);
+  }
+  for (let index = first; index <= last; index++) {
+    pushItem(index);
   }
 
   return (
@@ -275,6 +323,7 @@ export default function CollectionList<T>({
       prerenderRatio={prerenderRatio}
       ref={nativeRef}
       showsVerticalScrollIndicator={showsVerticalScrollIndicator}
+      stickyHeaderIndices={sortedStickyIndices}
       style={style}
       testID={testID}>
       {items}

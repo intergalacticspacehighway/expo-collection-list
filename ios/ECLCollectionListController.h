@@ -46,6 +46,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setPrerenderRatio:(CGFloat)prerenderRatio NS_SWIFT_NAME(setPrerenderRatio(_:));
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
     NS_SWIFT_NAME(setShowsVerticalScrollIndicator(_:));
+// Indices of the items that stick to the top of the list, as in a React
+// Native `ScrollView`.
+- (void)setStickyHeaderIndices:(NSArray<NSNumber *> *)stickyHeaderIndices
+    NS_SWIFT_NAME(setStickyHeaderIndices(_:));
 // The minimum time between two `onScroll` events, in milliseconds, as in a
 // React Native `ScrollView`.
 - (void)setScrollEventThrottle:(double)scrollEventThrottle NS_SWIFT_NAME(setScrollEventThrottle(_:));
