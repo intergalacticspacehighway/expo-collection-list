@@ -48,9 +48,14 @@ function round(value: number): string {
   return value.toFixed(1);
 }
 
-const RowItem = memo(function RowItem({ row }: { row: Row }) {
+type RowItemProps = { row: Row; onPress: (row: Row) => void };
+
+const RowItem = memo(function RowItem({ row, onPress }: RowItemProps) {
   return (
-    <View
+    <Pressable
+      // Not one accessibility element, so that the tests find the texts in the row.
+      accessible={false}
+      onPress={() => onPress(row)}
       ref={(view) => {
         if (view == null) {
           return;
@@ -66,7 +71,7 @@ const RowItem = memo(function RowItem({ row }: { row: Row }) {
       testID={`row-${row.id}`}>
       <Text style={styles.rowTitle}>{`Item ${row.id}`}</Text>
       <Text style={styles.rowText}>{row.text}</Text>
-    </View>
+    </Pressable>
   );
 });
 
@@ -99,6 +104,8 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
   const [counts, setCounts] = useState({ start: 0, end: 0 });
   const [viewable, setViewable] = useState('none');
   const [measured, setMeasured] = useState('');
+  const [pressed, setPressed] = useState('none');
+  const onPressRow = useCallback((row: Row) => setPressed(`Item ${row.id}`), []);
   const listRef = useRef<CollectionListMethods>(null);
   const loading = useRef({ start: false, end: false });
 
@@ -164,7 +171,10 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
     });
   }, []);
 
-  const renderItem = useCallback(({ item }: { item: Row }) => <RowItem row={item} />, []);
+  const renderItem = useCallback(
+    ({ item }: { item: Row }) => <RowItem onPress={onPressRow} row={item} />,
+    [onPressRow]
+  );
 
   return (
     <View style={styles.container}>
@@ -180,6 +190,7 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
           {rows.length > 0 ? `Loaded: Item ${firstId} to Item ${lastId}` : 'Loaded: none'}
         </Text>
         <Text style={styles.barText} testID="viewable">{`Viewable: ${viewable}`}</Text>
+        <Text style={styles.barText} testID="pressed">{`Pressed: ${pressed}`}</Text>
         <Text style={styles.barText} testID="edge-counts">
           {`onStartReached: ${counts.start} · onEndReached: ${counts.end}`}
         </Text>

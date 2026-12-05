@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { FlatList, Platform, StyleSheet, View } from 'react-native';
 import type {
+  GestureResponderEvent,
   HostInstance,
   NativeScrollEvent,
   NativeSyntheticEvent,
@@ -184,7 +185,8 @@ type EdgeReachedEvent = { nativeEvent: { distance: number } };
 type ViewableRangeChangeEvent = { nativeEvent: { first: number; last: number } };
 
 type NativeListProps = ViewProps &
-  ScrollEventProps & {
+  ScrollEventProps &
+  ResponderProps & {
     itemCount: number;
     estimatedItemSize?: number;
     prerenderRatio?: number;
@@ -448,6 +450,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     ref,
   } = props;
   const nativeRef = useRef<NativeListMethods>(null);
+  const responderProps = useScrollResponder();
   const flatListRef = useRef<FlatList<T>>(null);
   const getKey: (item: T, index: number) => string = keyExtractor ?? defaultKeyExtractor;
 
@@ -782,6 +785,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
   return (
     <NativeList
       {...scrollEventProps}
+      {...responderProps}
       estimatedItemSize={estimatedItemSize}
       initialScrollIndex={
         initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
@@ -810,6 +814,43 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       {cells}
     </NativeList>
   );
+}
+
+type ResponderProps = Pick<
+  ViewProps,
+  'onTouchStart' | 'onTouchMove' | 'onTouchEnd' | 'onTouchCancel' | 'onResponderTerminationRequest'
+> & {
+  // The React Native responder system reads this prop, but `ViewProps` does not declare it.
+  onScrollShouldSetResponder?: () => boolean;
+};
+
+/**
+ * As in a `ScrollView`: when the user drags the list, the list takes the touch from the view
+ * under the finger, so that the view does not get a press when the finger lifts (for example, a
+ * `Pressable` or a `TextInput` in an item). React Native offers the touch to the list on each
+ * scroll event that the user causes while a finger is down.
+ */
+function useScrollResponder(): ResponderProps {
+  const isTouching = useRef(false);
+  return useMemo(() => {
+    const updateTouching = (event: GestureResponderEvent) => {
+      isTouching.current = event.nativeEvent.touches.length !== 0;
+    };
+    return {
+      onTouchStart: () => {
+        isTouching.current = true;
+      },
+      onTouchMove: updateTouching,
+      onTouchEnd: updateTouching,
+      onTouchCancel: () => {
+        isTouching.current = false;
+      },
+      onScrollShouldSetResponder: () => isTouching.current,
+      // The list takes the touch only when it scrolls, and a `ScrollView` keeps the touch after
+      // it scrolls.
+      onResponderTerminationRequest: () => false,
+    };
+  }, []);
 }
 
 const styles = StyleSheet.create({

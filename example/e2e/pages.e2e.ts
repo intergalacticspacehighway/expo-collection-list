@@ -170,3 +170,65 @@ test('Pages measures an item where it is on the screen', async ({ app, screen })
   expect(Math.abs((rowY - listY) * scale - (row.y - list.y))).toBeLessThanOrEqual(tolerance(list));
   expect(Math.abs(rowHeight * scale - row.height)).toBeLessThanOrEqual(tolerance(list));
 });
+
+test('Pages calls onPress for a press that moves a little', async ({ app, device, screen }) => {
+  await app.open();
+  await openPages(screen);
+  await expect(screen.getByTestId('loaded')).toHaveText('Loaded: Item 80 to Item 139');
+  const list = await boxOf(screen.getByTestId('list'));
+  // Item 120 goes to the middle of the list. `Pressable` measures the item to find its touch area.
+  await screen.getByTestId('scroll-middle').tap();
+  await expect(async () => {
+    const row = await boxOf(screen.getByTestId('row-120'));
+    expect(row.y - list.y).toBeGreaterThan(list.height / 4);
+  }, 'item 120 is in the middle').toPass({ timeout: 5_000 });
+  const row = await boxOf(screen.getByTestId('row-120'));
+
+  // Press, move sideways by about 6 points (not a scroll), and release.
+  const { client, selection } = device.unstable_raw;
+  await client.interactions.pan({
+    ...selection,
+    x: row.x + row.width / 2,
+    y: row.y + row.height / 2,
+    dx: tolerance(list) * 2,
+    dy: 0,
+    holdMs: 150,
+    durationMs: 300,
+  });
+  await expect(screen.getByTestId('pressed')).toHaveText('Pressed: Item 120');
+});
+
+test('Pages does not call onPress when a short drag scrolls the list', async ({
+  app,
+  device,
+  screen,
+}) => {
+  await app.open();
+  await openPages(screen);
+  await expect(screen.getByTestId('loaded')).toHaveText('Loaded: Item 80 to Item 139');
+  const list = await boxOf(screen.getByTestId('list'));
+  await screen.getByTestId('scroll-middle').tap();
+  await expect(async () => {
+    const row = await boxOf(screen.getByTestId('row-120'));
+    expect(row.y - list.y).toBeGreaterThan(list.height / 4);
+  }, 'item 120 is in the middle').toPass({ timeout: 5_000 });
+  const before = await boxOf(screen.getByTestId('row-120'));
+
+  // Drag up slowly by about 25 points from the middle of the row. The finger stays inside the
+  // area that `Pressable` measured when the press started, but the list scrolls, so the list
+  // takes the touch, as a `ScrollView` does.
+  const { client, selection } = device.unstable_raw;
+  await client.interactions.pan({
+    ...selection,
+    x: before.x + before.width / 2,
+    y: before.y + before.height / 2,
+    dx: 0,
+    dy: -tolerance(list) * 8,
+    durationMs: 600,
+  });
+  await wait(1000);
+
+  const after = await boxOf(screen.getByTestId('row-120'));
+  expect(before.y - after.y).toBeGreaterThan(tolerance(list) * 3);
+  await expect(screen.getByTestId('pressed')).toHaveText('Pressed: none');
+});

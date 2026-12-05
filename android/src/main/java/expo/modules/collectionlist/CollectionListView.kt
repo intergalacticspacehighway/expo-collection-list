@@ -3,6 +3,7 @@
 package expo.modules.collectionlist
 
 import android.content.Context
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -12,9 +13,11 @@ import androidx.recyclerview.widget.RecyclerView
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
 import com.facebook.react.bridge.WritableMap
+import com.facebook.react.internal.featureflags.ReactNativeFeatureFlags
 import com.facebook.react.uimanager.PixelUtil
 import com.facebook.react.uimanager.UIManagerHelper
 import com.facebook.react.uimanager.events.Event
+import com.facebook.react.uimanager.events.NativeGestureUtil
 import com.facebook.react.views.scroll.ScrollEvent
 import com.facebook.react.views.scroll.ScrollEventType
 import expo.modules.kotlin.AppContext
@@ -46,7 +49,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private val onStartReached by EventDispatcher<Map<String, Any>>()
   private val onViewableRangeChange by EventDispatcher<Map<String, Any>>()
 
-  private val recyclerView = RecyclerView(context)
+  private val recyclerView: RecyclerView = ListRecyclerView(context)
   private val layoutManager = ListLayoutManager(context)
   private val adapter = Adapter()
 
@@ -1334,6 +1337,41 @@ private const val MAX_UPDATE_PASSES = 3
  * The synchronous render range request. React Native dispatches a synchronous event with a discrete
  * priority on the UI thread (`EventEmitter::experimental_flushSync`).
  */
+/**
+ * A RecyclerView that takes the touch from JavaScript when the user drags it, as a React Native
+ * `ScrollView` does. Then the view under the finger (for example, a `Pressable` or a `TextInput`
+ * in an item) gets a cancel, and no press when the finger lifts. With the React Native feature
+ * flag `shouldTriggerResponderTransferOnScrollAndroid`, the scroll events do this in JavaScript.
+ */
+private class ListRecyclerView(context: Context) : RecyclerView(context) {
+  private var isDragging = false
+
+  override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+    if (!super.onInterceptTouchEvent(event)) {
+      return false
+    }
+    if (!isDragging) {
+      isDragging = true
+      if (!ReactNativeFeatureFlags.shouldTriggerResponderTransferOnScrollAndroid()) {
+        NativeGestureUtil.notifyNativeGestureStarted(this, event)
+      }
+    }
+    return true
+  }
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    val handled = super.onTouchEvent(event)
+    val action = event.actionMasked
+    if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && isDragging) {
+      isDragging = false
+      if (!ReactNativeFeatureFlags.shouldTriggerResponderTransferOnScrollAndroid()) {
+        NativeGestureUtil.notifyNativeGestureEnded(this, event)
+      }
+    }
+    return handled
+  }
+}
+
 /** The position of a cell, in dp, that the list gave to React Native, and the tag of the cell then. */
 private data class PublishedOrigin(val tag: Int, val x: Float, val y: Float)
 
