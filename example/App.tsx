@@ -8,6 +8,7 @@ import { ContactsExample } from './examples/ContactsExample';
 import { FeedExample } from './examples/FeedExample';
 import { FormExample } from './examples/FormExample';
 import { PhotosExample } from './examples/PhotosExample';
+import { ScrollEventsExample } from './examples/ScrollEventsExample';
 import { StoreExample } from './examples/StoreExample';
 
 const EXAMPLES = {
@@ -40,6 +41,11 @@ const EXAMPLES = {
     title: 'Store',
     description: 'Horizontal carousels inside the list, large banners and ranked app rows.',
     Component: StoreExample,
+  },
+  scroll: {
+    title: 'Scroll events',
+    description: 'Reanimated useAnimatedScrollHandler and JS scroll events, with an event log.',
+    Component: ScrollEventsExample,
   },
 } as const;
 
@@ -79,7 +85,11 @@ export default function App() {
     return (
       <SafeAreaProvider>
         <Component onBack={() => setCurrent(null)} />
-        <StatusBar style={current === 'chat' || current === 'photos' ? 'light' : 'dark'} />
+        <StatusBar
+          style={
+            current === 'chat' || current === 'photos' || current === 'scroll' ? 'light' : 'dark'
+          }
+        />
       </SafeAreaProvider>
     );
   }

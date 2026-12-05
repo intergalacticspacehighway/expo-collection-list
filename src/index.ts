@@ -3,4 +3,5 @@ export type {
   CollectionListMethods,
   CollectionListProps,
   CollectionListRenderItemInfo,
+  CollectionListScrollEvent,
 } from './CollectionList';

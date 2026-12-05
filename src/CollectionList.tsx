@@ -2,7 +2,14 @@ import { requireNativeView } from 'expo';
 import * as React from 'react';
 import { memo, startTransition, useCallback, useImperativeHandle, useRef, useState } from 'react';
 import { FlatList, Platform, StyleSheet } from 'react-native';
-import type { StyleProp, ViewProps, ViewStyle } from 'react-native';
+import type {
+  HostInstance,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
+  StyleProp,
+  ViewProps,
+  ViewStyle,
+} from 'react-native';
 
 export type CollectionListRenderItemInfo<T> = {
   readonly item: T;
@@ -12,7 +19,14 @@ export type CollectionListRenderItemInfo<T> = {
 export type CollectionListMethods = {
   /** Scrolls so that the item at `index` is at the top of the list. */
   scrollToIndex: (params: { index: number; animated?: boolean }) => void;
+  /** Returns the native view that scrolls and sends the scroll events. */
+  getScrollableNode: () => HostInstance | null;
+  /** Returns the native view that scrolls and sends the scroll events. */
+  getNativeScrollRef: () => HostInstance | null;
 };
+
+/** A scroll event, with the same payload as a React Native `ScrollView` event. */
+export type CollectionListScrollEvent = NativeSyntheticEvent<NativeScrollEvent>;
 
 export type CollectionListProps<T> = {
   /** The items to render. */
@@ -28,10 +42,32 @@ export type CollectionListProps<T> = {
   /** Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1. */
   prerenderRatio?: number;
   showsVerticalScrollIndicator?: boolean;
+  /** Called for each scroll, at most once in each `scrollEventThrottle` milliseconds. */
+  onScroll?: (event: CollectionListScrollEvent) => void;
+  /** Called when the user starts to drag the list. */
+  onScrollBeginDrag?: (event: CollectionListScrollEvent) => void;
+  /** Called when the user stops dragging the list. The event has the `velocity`. */
+  onScrollEndDrag?: (event: CollectionListScrollEvent) => void;
+  /** Called when the momentum scroll starts after a drag. */
+  onMomentumScrollBegin?: (event: CollectionListScrollEvent) => void;
+  /** Called when the momentum scroll or an animated scroll stops. */
+  onMomentumScrollEnd?: (event: CollectionListScrollEvent) => void;
+  /** Minimum time between two `onScroll` events, in milliseconds, as in a `ScrollView`. Default: 0 (each frame). */
+  scrollEventThrottle?: number;
   style?: StyleProp<ViewStyle>;
   testID?: string;
   ref?: React.Ref<CollectionListMethods>;
 };
+
+type ScrollEventProps = Pick<
+  CollectionListProps<unknown>,
+  | 'onScroll'
+  | 'onScrollBeginDrag'
+  | 'onScrollEndDrag'
+  | 'onMomentumScrollBegin'
+  | 'onMomentumScrollEnd'
+  | 'scrollEventThrottle'
+>;
 
 type RenderRange = { readonly first: number; readonly last: number };
 
@@ -39,17 +75,20 @@ type RenderRangeChangeEvent = {
   nativeEvent: { first: number; last: number; sync: boolean };
 };
 
-type NativeListProps = ViewProps & {
-  itemCount: number;
-  estimatedItemSize?: number;
-  prerenderRatio?: number;
-  showsVerticalScrollIndicator?: boolean;
-  onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
-  ref?: React.Ref<NativeListMethods>;
-};
+type NativeListProps = ViewProps &
+  ScrollEventProps & {
+    itemCount: number;
+    estimatedItemSize?: number;
+    prerenderRatio?: number;
+    showsVerticalScrollIndicator?: boolean;
+    onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
+    ref?: React.Ref<NativeListMethods>;
+  };
 
+// The ref of an Expo native view: the view functions, and the React Native view.
 type NativeListMethods = {
   scrollToIndex: (index: number, animated: boolean) => Promise<void>;
+  getNativeRef: () => HostInstance | null;
 };
 
 type NativeCellProps = ViewProps & { index: number };
@@ -133,6 +172,12 @@ export default function CollectionList<T>({
   initialNumToRender = 10,
   prerenderRatio,
   showsVerticalScrollIndicator,
+  onScroll,
+  onScrollBeginDrag,
+  onScrollEndDrag,
+  onMomentumScrollBegin,
+  onMomentumScrollEnd,
+  scrollEventThrottle,
   style,
   testID,
   ref,
@@ -145,9 +190,9 @@ export default function CollectionList<T>({
     last: Math.max(0, initialNumToRender - 1),
   }));
 
-  useImperativeHandle(
-    ref,
-    () => ({
+  useImperativeHandle(ref, () => {
+    const getScrollableNode = () => nativeRef.current?.getNativeRef() ?? null;
+    const methods: CollectionListMethods = {
       scrollToIndex: ({ index, animated }) => {
         if (nativeRef.current != null) {
           nativeRef.current.scrollToIndex(index, animated ?? true);
@@ -155,9 +200,24 @@ export default function CollectionList<T>({
           flatListRef.current?.scrollToIndex({ index, animated });
         }
       },
-    }),
-    []
-  );
+      getScrollableNode,
+      getNativeScrollRef: getScrollableNode,
+    };
+    // As with a React Native `ScrollView`, the ref is the native view with the list methods.
+    // `findNodeHandle`, `Animated.event` (with `useNativeDriver`) and Reanimated scroll handlers
+    // then find the view that sends the scroll events.
+    const host = getScrollableNode();
+    return host != null ? Object.assign(host, methods) : methods;
+  }, []);
+
+  const scrollEventProps: ScrollEventProps = {
+    onScroll,
+    onScrollBeginDrag,
+    onScrollEndDrag,
+    onMomentumScrollBegin,
+    onMomentumScrollEnd,
+    scrollEventThrottle,
+  };
 
   const handleRenderRangeChange = useCallback((event: RenderRangeChangeEvent) => {
     const { first, last, sync } = event.nativeEvent;
@@ -175,6 +235,7 @@ export default function CollectionList<T>({
   if (NativeList == null) {
     return (
       <FlatList
+        {...scrollEventProps}
         data={data}
         initialNumToRender={initialNumToRender}
         keyExtractor={keyExtractor ?? defaultKeyExtractor}
@@ -207,6 +268,7 @@ export default function CollectionList<T>({
 
   return (
     <NativeList
+      {...scrollEventProps}
       estimatedItemSize={estimatedItemSize}
       itemCount={itemCount}
       onRenderRangeChange={handleRenderRangeChange}

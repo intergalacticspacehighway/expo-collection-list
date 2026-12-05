@@ -3,7 +3,11 @@
 #import "ECLCollectionListController.h"
 
 #import <ExpoModulesCore/ExpoFabricViewObjC.h>
+#import <React/RCTEventDispatcherProtocol.h>
+#import <React/RCTScrollEvent.h>
 #import <jsi/jsi.h>
+#import <react/featureflags/ReactNativeFeatureFlags.h>
+#import <react/renderer/components/scrollview/ScrollEvent.h>
 #import <react/renderer/core/EventEmitter.h>
 
 #import <algorithm>
@@ -58,6 +62,9 @@ const IndexRange kEmptyRange{};
 @interface ExpoFabricViewObjC (ECLCollectionList)
 - (BOOL)ecl_hasEventEmitter;
 - (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first last:(int)last;
+- (void)ecl_dispatchScrollEvent:(const std::string &)type
+                        payload:(std::shared_ptr<const react::ScrollEvent>)payload
+                         unique:(BOOL)unique;
 @end
 
 @implementation ExpoFabricViewObjC (ECLCollectionList)
@@ -89,7 +96,38 @@ const IndexRange kEmptyRange{};
   });
 }
 
+- (void)ecl_dispatchScrollEvent:(const std::string &)type
+                        payload:(std::shared_ptr<const react::ScrollEvent>)payload
+                         unique:(BOOL)unique
+{
+  if (!_eventEmitter) {
+    return;
+  }
+  // The same event types and payloads as a React Native `ScrollView`, so that
+  // `Animated.event` and Reanimated scroll handlers can read them.
+  if (unique) {
+    // A newer scroll event replaces one that JavaScript did not receive yet.
+    _eventEmitter->dispatchUniqueEvent(type, std::move(payload));
+  } else {
+    _eventEmitter->dispatchEvent(type, std::move(payload));
+  }
+}
+
 @end
+
+#pragma mark - Scroll events
+
+namespace {
+
+enum class ECLScrollEventType {
+  Scroll,
+  BeginDrag,
+  EndDrag,
+  MomentumBegin,
+  MomentumEnd,
+};
+
+} // namespace
 
 #pragma mark - Layout
 
@@ -271,6 +309,11 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // Item that an animated `scrollToIndex` scrolls to, or -1. When the
   // animation ends, it becomes the scroll target.
   NSInteger _animatedTargetIndex;
+
+  // Scroll events, as in a React Native `ScrollView`.
+  NSTimeInterval _scrollEventThrottle;
+  NSTimeInterval _lastScrollEventTime;
+  BOOL _isUserTriggeredScrolling;
 }
 
 - (instancetype)initWithHostView:(UIView *)hostView
@@ -363,6 +406,20 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 - (void)setPrerenderRatio:(CGFloat)prerenderRatio
 {
   _prerenderRatio = std::max<CGFloat>(0, prerenderRatio);
+}
+
+- (void)setScrollEventThrottle:(double)scrollEventThrottle
+{
+  // As in a React Native `ScrollView`: the value is in milliseconds, and a
+  // value of one frame (at 60 Hz) or less sends an event for each scroll.
+  NSTimeInterval seconds = scrollEventThrottle / 1000.0;
+  if (seconds < 0) {
+    _scrollEventThrottle = INFINITY;
+  } else if (seconds <= 1.0 / 60.0) {
+    _scrollEventThrottle = 0;
+  } else {
+    _scrollEventThrottle = seconds;
+  }
 }
 
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
@@ -767,12 +824,50 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
 {
   [self _updateRenderRange];
+  NSTimeInterval now = CACurrentMediaTime();
+  if (_lastScrollEventTime == 0 || now - _lastScrollEventTime > _scrollEventThrottle) {
+    _lastScrollEventTime = now;
+    [self _dispatchScrollEvent:ECLScrollEventType::Scroll];
+  }
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
 {
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
+  _lastScrollEventTime = 0;
+  [self _dispatchScrollEvent:ECLScrollEventType::BeginDrag];
+  _isUserTriggeredScrolling = YES;
+}
+
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset
+{
+  [self _dispatchScrollEvent:ECLScrollEventType::EndDrag velocity:velocity targetContentOffset:*targetContentOffset];
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
+{
+  _lastScrollEventTime = 0;
+  if (!decelerate) {
+    _isUserTriggeredScrolling = NO;
+    [self _sendScrollEventForNativeAnimations:@"onScrollEnded"];
+  }
+}
+
+- (void)scrollViewWillBeginDecelerating:(UIScrollView *)scrollView
+{
+  _lastScrollEventTime = 0;
+  [self _dispatchScrollEvent:ECLScrollEventType::MomentumBegin];
+}
+
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
+{
+  _lastScrollEventTime = 0;
+  [self _dispatchScrollEvent:ECLScrollEventType::MomentumEnd];
+  _isUserTriggeredScrolling = NO;
+  [self _sendScrollEventForNativeAnimations:@"onScrollEnded"];
 }
 
 - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView
@@ -784,6 +879,11 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView
 {
+  // As in a React Native `ScrollView`, an animated scroll ends with a scroll
+  // event and a momentum end event.
+  _lastScrollEventTime = 0;
+  [self _dispatchScrollEvent:ECLScrollEventType::Scroll];
+  [self _dispatchScrollEvent:ECLScrollEventType::MomentumEnd];
   if (_animatedTargetIndex < 0) {
     return;
   }
@@ -796,6 +896,89 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   if (std::fabs(offset - scrollView.contentOffset.y) > 0.5) {
     scrollView.contentOffset = CGPointMake(0, offset);
   }
+}
+
+#pragma mark - Scroll events
+
+- (void)_dispatchScrollEvent:(ECLScrollEventType)type
+{
+  [self _dispatchScrollEvent:type velocity:CGPointZero targetContentOffset:CGPointZero];
+}
+
+/*
+ * Sends a scroll event with the payload of a React Native `ScrollView` event.
+ */
+- (void)_dispatchScrollEvent:(ECLScrollEventType)type
+                    velocity:(CGPoint)velocity
+         targetContentOffset:(CGPoint)targetContentOffset
+{
+  ExpoFabricViewObjC *hostView = _hostView;
+  if (hostView == nil || ![hostView ecl_hasEventEmitter]) {
+    return;
+  }
+  UIScrollView *scrollView = _collectionView;
+  react::ScrollEvent metrics;
+  metrics.contentSize = {scrollView.contentSize.width, scrollView.contentSize.height};
+  metrics.contentOffset = {scrollView.contentOffset.x, scrollView.contentOffset.y};
+  UIEdgeInsets inset = scrollView.contentInset;
+  metrics.contentInset = {.left = inset.left, .top = inset.top, .right = inset.right, .bottom = inset.bottom};
+  metrics.containerSize = {scrollView.bounds.size.width, scrollView.bounds.size.height};
+  metrics.zoomScale = scrollView.zoomScale;
+  metrics.timestamp = CACurrentMediaTime();
+  metrics.responderIgnoreScroll = !_isUserTriggeredScrolling;
+
+  switch (type) {
+    case ECLScrollEventType::Scroll:
+      [hostView ecl_dispatchScrollEvent:"scroll" payload:std::make_shared<react::ScrollEvent>(metrics) unique:YES];
+      [self _sendScrollEventForNativeAnimations:@"onScroll"];
+      break;
+    case ECLScrollEventType::BeginDrag:
+      [hostView ecl_dispatchScrollEvent:"scrollBeginDrag"
+                                payload:std::make_shared<react::ScrollEvent>(metrics)
+                                 unique:NO];
+      break;
+    case ECLScrollEventType::EndDrag: {
+      auto endDrag = std::make_shared<react::ScrollEndDragEvent>(metrics);
+      endDrag->velocity = {velocity.x, velocity.y};
+      endDrag->targetContentOffset = {targetContentOffset.x, targetContentOffset.y};
+      [hostView ecl_dispatchScrollEvent:"scrollEndDrag" payload:endDrag unique:NO];
+      break;
+    }
+    case ECLScrollEventType::MomentumBegin:
+      [hostView ecl_dispatchScrollEvent:"momentumScrollBegin"
+                                payload:std::make_shared<react::ScrollEvent>(metrics)
+                                 unique:NO];
+      break;
+    case ECLScrollEventType::MomentumEnd:
+      [hostView ecl_dispatchScrollEvent:"momentumScrollEnd"
+                                payload:std::make_shared<react::ScrollEvent>(metrics)
+                                 unique:NO];
+      break;
+  }
+}
+
+/*
+ * Without C++ Animated, native `Animated.event` handlers receive scroll events
+ * from the legacy event dispatcher, as for a React Native `ScrollView`.
+ */
+- (void)_sendScrollEventForNativeAnimations:(NSString *)eventName
+{
+  if (react::ReactNativeFeatureFlags::cxxNativeAnimatedEnabled()) {
+    return;
+  }
+  UIScrollView *scrollView = _collectionView;
+  RCTScrollEvent *event = [[RCTScrollEvent alloc] initWithEventName:eventName
+                                                           reactTag:@(_hostView.tag)
+                                            scrollViewContentOffset:scrollView.contentOffset
+                                             scrollViewContentInset:scrollView.contentInset
+                                              scrollViewContentSize:scrollView.contentSize
+                                                    scrollViewFrame:scrollView.frame
+                                                scrollViewZoomScale:scrollView.zoomScale
+                                                           userData:nil
+                                                      coalescingKey:0];
+  [[NSNotificationCenter defaultCenter] postNotificationName:RCTNotifyEventDispatcherObserversOfEvent_DEPRECATED
+                                                      object:nil
+                                                    userInfo:@{@"event" : event}];
 }
 
 #pragma mark - Commands

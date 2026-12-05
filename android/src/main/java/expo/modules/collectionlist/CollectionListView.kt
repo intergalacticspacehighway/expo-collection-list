@@ -15,6 +15,8 @@ import com.facebook.react.bridge.WritableMap
 import com.facebook.react.uimanager.PixelUtil
 import com.facebook.react.uimanager.UIManagerHelper
 import com.facebook.react.uimanager.events.Event
+import com.facebook.react.views.scroll.ScrollEvent
+import com.facebook.react.views.scroll.ScrollEventType
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
@@ -33,6 +35,9 @@ import kotlin.math.roundToInt
  * When an item in the visible rect is not rendered, the list asks JavaScript to render it with a
  * synchronous event, which React renders and mounts on the UI thread. Items in the prerender rect
  * are requested with an asynchronous event.
+ *
+ * The list sends the scroll events of a React Native `ScrollView` (`onScroll`, `onScrollBeginDrag`,
+ * `onScrollEndDrag`, `onMomentumScrollBegin` and `onMomentumScrollEnd`), with the same payloads.
  */
 class CollectionListView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   private val onRenderRangeChange by EventDispatcher<Map<String, Any>>()
@@ -70,6 +75,15 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // can change height after the scroll, so the list moves to it again after each update.
   private var scrollTargetIndex = -1
 
+  // Scroll events, as in a React Native `ScrollView`.
+  private var scrollEventThrottle = 0
+  private var lastScrollEventTime = 0L
+  private var lastScrollEventOffset = 0
+  private var flingVelocityX = 0f
+  private var flingVelocityY = 0f
+  private var scrollState = RecyclerView.SCROLL_STATE_IDLE
+  private var isMomentumScrolling = false
+
   // `requestLayout` can run in the superclass constructor, before the fields above exist.
   private var isInitialized = false
 
@@ -100,15 +114,26 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
             lastScrollDy = dy
           }
           updateRenderRange()
+          dispatchScrollEvent()
         }
 
         override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
           if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
             scrollTargetIndex = -1
           }
+          scrollStateDidChange(newState)
         }
       }
     )
+    // `fling` gives the velocity of the drag when it ends. The fling continues.
+    recyclerView.onFlingListener =
+      object : RecyclerView.OnFlingListener() {
+        override fun onFling(velocityX: Int, velocityY: Int): Boolean {
+          flingVelocityX = velocityX.toFloat()
+          flingVelocityY = velocityY.toFloat()
+          return false
+        }
+      }
     addView(recyclerView)
     isInitialized = true
   }
@@ -145,6 +170,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   fun setPrerenderRatio(ratio: Float) {
     prerenderRatio = max(0f, ratio)
+  }
+
+  fun setScrollEventThrottle(throttle: Int) {
+    scrollEventThrottle = throttle
   }
 
   fun setShowsVerticalScrollIndicator(shows: Boolean) {
@@ -425,6 +454,121 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val surfaceId = UIManagerHelper.getSurfaceId(this)
     UIManagerHelper.getEventDispatcher(reactContext)
       ?.dispatchEvent(SyncRenderRangeChangeEvent(surfaceId, id, range.first, range.last))
+  }
+
+  // MARK: - Scroll events
+
+  /**
+   * Sends the drag and momentum events from the scroll state, as a React Native `ScrollView` does:
+   * a drag that ends sends `onScrollEndDrag`, then `onMomentumScrollBegin`, and the scroll that
+   * stops after it sends `onMomentumScrollEnd`. An animated `scrollToIndex` sends only
+   * `onMomentumScrollEnd` when it stops.
+   */
+  private fun scrollStateDidChange(newState: Int) {
+    val oldState = scrollState
+    scrollState = newState
+    if (newState == oldState) {
+      return
+    }
+    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+      if (isMomentumScrolling) {
+        // A drag stops the momentum scroll.
+        isMomentumScrolling = false
+        dispatchScrollEvent(ScrollEventType.MOMENTUM_END)
+      }
+      flingVelocityX = 0f
+      flingVelocityY = 0f
+      lastScrollEventTime = 0L
+      dispatchScrollEvent(ScrollEventType.BEGIN_DRAG)
+      return
+    }
+    if (oldState == RecyclerView.SCROLL_STATE_DRAGGING) {
+      // A React Native `ScrollView` gives the velocity of the finger in pixels per millisecond.
+      // A fling moves the content against the finger.
+      val velocityX = -flingVelocityX / 1000f
+      val velocityY = -flingVelocityY / 1000f
+      dispatchScrollEvent(ScrollEventType.END_DRAG, velocityX, velocityY)
+      dispatchScrollEvent(ScrollEventType.MOMENTUM_BEGIN, velocityX, velocityY)
+      isMomentumScrolling = true
+    }
+    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+      // The last scroll event has the final position.
+      lastScrollEventTime = 0L
+      dispatchScrollEvent()
+      if (isMomentumScrolling || oldState == RecyclerView.SCROLL_STATE_SETTLING) {
+        isMomentumScrolling = false
+        dispatchScrollEvent(ScrollEventType.MOMENTUM_END)
+      }
+    }
+  }
+
+  /** Sends `onScroll`, at most once in each `scrollEventThrottle` milliseconds. */
+  private fun dispatchScrollEvent() {
+    val now = System.currentTimeMillis()
+    if (lastScrollEventTime != 0L && scrollEventThrottle >= max(17L, now - lastScrollEventTime)) {
+      return
+    }
+    val offset = contentOffsetY()
+    val elapsed = now - lastScrollEventTime
+    val velocityY =
+      if (lastScrollEventTime != 0L && elapsed > 0) (offset - lastScrollEventOffset).toFloat() / elapsed else 0f
+    lastScrollEventTime = now
+    lastScrollEventOffset = offset
+    dispatchScrollEvent(ScrollEventType.SCROLL, 0f, velocityY, offset)
+  }
+
+  private fun dispatchScrollEvent(
+    type: ScrollEventType,
+    velocityX: Float = 0f,
+    velocityY: Float = 0f,
+    offset: Int = contentOffsetY(),
+  ) {
+    val reactContext = context as? ReactContext ?: return
+    val eventDispatcher = UIManagerHelper.getEventDispatcher(reactContext) ?: return
+    val padding = recyclerView.paddingTop + recyclerView.paddingBottom
+    val contentHeight = min(Int.MAX_VALUE.toLong(), sumOfHeights(itemCount) + padding).toInt()
+    eventDispatcher.dispatchEvent(
+      ScrollEvent.obtain(
+        UIManagerHelper.getSurfaceId(this),
+        id,
+        type,
+        0f,
+        offset.toFloat(),
+        velocityX,
+        velocityY,
+        recyclerView.width,
+        contentHeight,
+        recyclerView.width,
+        recyclerView.height,
+      )
+    )
+  }
+
+  /**
+   * The scroll position in pixels: the space above the first visible item (with the heights that
+   * the RecyclerView lays out) minus the part of that item above the top.
+   */
+  private fun contentOffsetY(): Int {
+    val first = layoutManager.findFirstVisibleItemPosition()
+    if (first == RecyclerView.NO_POSITION) {
+      return 0
+    }
+    val view = layoutManager.findViewByPosition(first) ?: return 0
+    val offset = sumOfHeights(first) - (layoutManager.getDecoratedTop(view) - recyclerView.paddingTop)
+    return offset.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+  }
+
+  /** The total height of the items before `end`, as `heightOfItem` gives them. */
+  private fun sumOfHeights(end: Int): Long {
+    val estimate = estimatedHeight()
+    var sum = estimate.toLong() * end
+    for (index in cellsByIndex.headMap(end).keys) {
+      val height = heights.getOrElse(index) { -1 }
+      if (height >= 0) {
+        sum += height - estimate
+      }
+    }
+    return sum
   }
 
   // MARK: - Commands

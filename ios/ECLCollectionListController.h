@@ -25,6 +25,10 @@ NS_ASSUME_NONNULL_BEGIN
  * to render it with a synchronous event: React renders and mounts it on the
  * main thread before Core Animation commits the frame. Items in the prerender
  * rect are requested with an asynchronous event.
+ *
+ * The list sends the scroll events of a React Native `ScrollView` (`onScroll`,
+ * `onScrollBeginDrag`, `onScrollEndDrag`, `onMomentumScrollBegin` and
+ * `onMomentumScrollEnd`), with the same payloads.
  */
 @interface ECLCollectionListController : NSObject
 
@@ -42,6 +46,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setPrerenderRatio:(CGFloat)prerenderRatio NS_SWIFT_NAME(setPrerenderRatio(_:));
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
     NS_SWIFT_NAME(setShowsVerticalScrollIndicator(_:));
+// The minimum time between two `onScroll` events, in milliseconds, as in a
+// React Native `ScrollView`.
+- (void)setScrollEventThrottle:(double)scrollEventThrottle NS_SWIFT_NAME(setScrollEventThrottle(_:));
 
 - (void)mountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(mountCell(_:));
 - (void)unmountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(unmountCell(_:));

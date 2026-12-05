@@ -5,6 +5,12 @@ import ExpoModulesCore
 /// The native view of `<CollectionList>`. `ECLCollectionListController` does the work.
 class CollectionListView: ExpoView {
   let onRenderRangeChange = EventDispatcher()
+  // The controller sends the scroll events through the Fabric event emitter.
+  let onScroll = EventDispatcher()
+  let onScrollBeginDrag = EventDispatcher()
+  let onScrollEndDrag = EventDispatcher()
+  let onMomentumScrollBegin = EventDispatcher()
+  let onMomentumScrollEnd = EventDispatcher()
   private(set) lazy var controller = ECLCollectionListController(hostView: self)
 
   required init(appContext: AppContext? = nil) {

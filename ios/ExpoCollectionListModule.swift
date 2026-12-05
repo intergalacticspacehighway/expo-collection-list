@@ -7,7 +7,14 @@ public class ExpoCollectionListModule: Module {
     Name("ExpoCollectionList")
 
     View(CollectionListView.self) {
-      Events("onRenderRangeChange")
+      Events(
+        "onRenderRangeChange",
+        "onScroll",
+        "onScrollBeginDrag",
+        "onScrollEndDrag",
+        "onMomentumScrollBegin",
+        "onMomentumScrollEnd"
+      )
 
       Prop("itemCount") { (view: CollectionListView, itemCount: Int) in
         view.controller.setItemCount(itemCount)
@@ -19,6 +26,10 @@ public class ExpoCollectionListModule: Module {
 
       Prop("prerenderRatio") { (view: CollectionListView, ratio: Double?) in
         view.controller.setPrerenderRatio(CGFloat(ratio ?? 1))
+      }
+
+      Prop("scrollEventThrottle") { (view: CollectionListView, throttle: Double?) in
+        view.controller.setScrollEventThrottle(throttle ?? 0)
       }
 
       Prop("showsVerticalScrollIndicator") { (view: CollectionListView, shows: Bool?) in

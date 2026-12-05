@@ -11,7 +11,16 @@ class ExpoCollectionListModule : Module() {
     Name("ExpoCollectionList")
 
     View(CollectionListView::class) {
-      Events("onRenderRangeChange")
+      // The list sends the scroll events with the React Native `ScrollEvent`, which has the same
+      // event names.
+      Events(
+        "onRenderRangeChange",
+        "onScroll",
+        "onScrollBeginDrag",
+        "onScrollEndDrag",
+        "onMomentumScrollBegin",
+        "onMomentumScrollEnd",
+      )
 
       Prop("itemCount") { view: CollectionListView, itemCount: Int ->
         view.setItemCount(itemCount)
@@ -23,6 +32,10 @@ class ExpoCollectionListModule : Module() {
 
       Prop("prerenderRatio") { view: CollectionListView, ratio: Double? ->
         view.setPrerenderRatio((ratio ?: 1.0).toFloat())
+      }
+
+      Prop("scrollEventThrottle") { view: CollectionListView, throttle: Int? ->
+        view.setScrollEventThrottle(throttle ?: 0)
       }
 
       Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->

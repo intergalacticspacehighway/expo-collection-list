@@ -67,6 +67,12 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `initialNumToRender` | `number` | `10` | Items to render before the list asks for items. |
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
 | `showsVerticalScrollIndicator` | `boolean` | `true` | |
+| `onScroll` | `(event) => void` | | Called for each scroll. The event is the same as a `ScrollView` scroll event (`contentOffset`, `contentSize`, `layoutMeasurement`, `contentInset`, `zoomScale`). It can also be a Reanimated scroll handler (see [Scroll events](#scroll-events)). |
+| `onScrollBeginDrag` | `(event) => void` | | Called when the user starts to drag the list. |
+| `onScrollEndDrag` | `(event) => void` | | Called when the user stops dragging the list. The event also has `velocity`. |
+| `onMomentumScrollBegin` | `(event) => void` | | Called when the momentum scroll starts after a drag. |
+| `onMomentumScrollEnd` | `(event) => void` | | Called when the momentum scroll or an animated scroll stops. |
+| `scrollEventThrottle` | `number` | `0` | Minimum time between two `onScroll` events, in milliseconds, as in a `ScrollView`. `0` sends an event for each frame. |
 | `style` | `StyleProp<ViewStyle>` | | Give the list a size, for example `{ flex: 1 }`. |
 | `testID` | `string` | | |
 
@@ -75,6 +81,39 @@ export function Messages({ messages }: { messages: Message[] }) {
 | Method | Description |
 | --- | --- |
 | `scrollToIndex({ index, animated? })` | Scrolls so that the item at `index` is at the top. `animated` defaults to `true`. Without animation, the list moves to the item again after the item's real height is known. |
+| `getScrollableNode()` | Returns the native view that scrolls and sends the scroll events. |
+| `getNativeScrollRef()` | The same as `getScrollableNode()`. |
+
+As with a `ScrollView`, the ref is the native view of the list, with these methods added. So `findNodeHandle(ref)` gives the view that sends the scroll events.
+
+### Scroll events
+
+The list sends the scroll events of a React Native `ScrollView`, with the same event names and payloads. So code that reads `ScrollView` events works with the list:
+
+- JavaScript props: `onScroll`, `onScrollBeginDrag`, `onScrollEndDrag`, `onMomentumScrollBegin` and `onMomentumScrollEnd`.
+- Reanimated: `useAnimatedScrollHandler` receives the events on the UI thread.
+- `Animated.event` with `useNativeDriver: true`. The list sends the events for it, as a `ScrollView` does, but this is not tested yet.
+
+```tsx
+import Animated, { useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
+
+const AnimatedCollectionList = Animated.createAnimatedComponent(CollectionList);
+
+function List() {
+  const scrollY = useSharedValue(0);
+  const onScroll = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      scrollY.value = event.contentOffset.y;
+    },
+    onEndDrag: (event) => {
+      console.log('velocity', event.velocity?.y);
+    },
+  });
+  return <AnimatedCollectionList data={data} renderItem={renderItem} onScroll={onScroll} />;
+}
+```
+
+The [Scroll events example](example/examples/ScrollEventsExample.tsx) uses Reanimated and the JavaScript props, and shows each event in a log.
 
 ## How it works
 
@@ -98,6 +137,7 @@ The [`example`](example) folder has an Expo app with six lists. Each list is one
 | Contacts | 20,000 short rows with a `Switch`, and a header for each letter. Many items fit on the screen, so each frame needs more new items. |
 | Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
+| Scroll events | A Reanimated `useAnimatedScrollHandler` moves a header and a progress bar, and a log shows each scroll event. A button changes to the JavaScript event props. |
 
 ```sh
 npm install            # in the repository root, builds the module
@@ -107,7 +147,7 @@ npx expo run:ios       # or: npx expo run:ios --configuration Release
 npx expo run:android   # or: npx expo run:android --variant release
 ```
 
-The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form` or `store`).
+The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form`, `store` or `scroll`).
 
 ## Performance
 
@@ -148,7 +188,9 @@ Measure your own items on a real device.
   - Text that you keep outside the item stays after the item scrolls far away and comes back.
   - The list does not move for the keyboard, so the keyboard can cover a focused field. Your app must make space for the keyboard.
   - When a focused field scrolls far away, its item unmounts and the keyboard closes. The field does not get `onBlur`.
+- **Scroll events:** the list does not send `onScrollToTop`, and it does not support `RefreshControl`, sticky headers or components that need a real `ScrollView` (for example, `KeyboardAwareScrollView`). On Android, the content offset and content size use the estimated height for items that are not rendered.
 - **Not tested yet:** horizontal lists, sections, sticky headers, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
+- **`Animated.event` with `useNativeDriver`** is not tested yet.
 
 ## License
 
