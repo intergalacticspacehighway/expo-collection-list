@@ -16,6 +16,14 @@ class CollectionListCellView(context: Context, appContext: AppContext) : ExpoVie
 
   internal var list: CollectionListView? = null
 
+  /**
+   * True after Fabric lays out the view for the first time. Until then, its height is 0. This is not
+   * `isLaidOut`: Android clears that when the view is detached, and the list moves cells between
+   * RecyclerView items, but Fabric does not lay out a moved cell again.
+   */
+  internal var hasLayout = false
+    private set
+
   fun setItemIndex(index: Int) {
     if (index == itemIndex) {
       return
@@ -30,6 +38,7 @@ class CollectionListCellView(context: Context, appContext: AppContext) : ExpoVie
 
   override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
     // Fabric lays out the children.
+    hasLayout = true
   }
 
   override fun requestLayout() {

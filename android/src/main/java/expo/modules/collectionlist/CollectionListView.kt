@@ -300,7 +300,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
    * and the RecyclerView would then lay out every item to fill the screen. `onSizeChanged` records
    * the real height after the layout.
    */
-  private fun measuredHeightOf(cell: CollectionListCellView): Int = if (cell.isLaidOut) cell.height else -1
+  private fun measuredHeightOf(cell: CollectionListCellView): Int = if (cell.hasLayout) cell.height else -1
 
   /** Returns true if the height changed. */
   private fun setMeasuredHeight(index: Int, height: Int): Boolean {
