@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { FlatList, Platform, StyleSheet } from 'react-native';
 import type {
+  GestureResponderEvent,
   HostInstance,
   NativeScrollEvent,
   NativeSyntheticEvent,
@@ -148,6 +149,51 @@ function largestBelow(sorted: readonly number[], value: number): number {
   return low > 0 ? sorted[low - 1] : -1;
 }
 
+/** Distance that a touch moves before the list takes it from its items, in points. */
+const SCROLL_TOUCH_SLOP = 10;
+
+/**
+ * Makes the list take the JavaScript responder when a touch starts to scroll
+ * it, as a `ScrollView` does. The item that had the touch (for example, a
+ * `Pressable`) then gets `onResponderTerminate` and does not call `onPress`
+ * when the finger lifts.
+ *
+ * A `ScrollView` does this from its `onScroll` events. This list uses touch
+ * moves instead, because a Reanimated scroll handler can keep the scroll
+ * events away from the JavaScript responder system.
+ */
+function useScrollResponder() {
+  const start = useRef<{ x: number; y: number } | null>(null);
+  return useMemo(
+    () => ({
+      onTouchStart: (event: GestureResponderEvent) => {
+        const { pageX, pageY, touches } = event.nativeEvent;
+        start.current = touches.length <= 1 ? { x: pageX, y: pageY } : null;
+      },
+      onTouchEnd: (event: GestureResponderEvent) => {
+        if (event.nativeEvent.touches.length === 0) {
+          start.current = null;
+        }
+      },
+      onTouchCancel: () => {
+        start.current = null;
+      },
+      onMoveShouldSetResponderCapture: (event: GestureResponderEvent) => {
+        const origin = start.current;
+        if (origin == null) {
+          return false;
+        }
+        const dx = Math.abs(event.nativeEvent.pageX - origin.x);
+        const dy = Math.abs(event.nativeEvent.pageY - origin.y);
+        return dy > SCROLL_TOUCH_SLOP && dy > dx;
+      },
+      // The list keeps the touch until the finger lifts.
+      onResponderTerminationRequest: () => false,
+    }),
+    []
+  );
+}
+
 function isSameRange(a: RenderRange, b: RenderRange): boolean {
   return a.first === b.first && a.last === b.last;
 }
@@ -213,6 +259,7 @@ export default function CollectionList<T>({
   ref,
 }: CollectionListProps<T>) {
   const nativeRef = useRef<NativeListMethods>(null);
+  const scrollResponderProps = useScrollResponder();
   const flatListRef = useRef<FlatList<T>>(null);
 
   const [range, setRange] = useState<RenderRange>(() => ({
@@ -317,6 +364,7 @@ export default function CollectionList<T>({
   return (
     <NativeList
       {...scrollEventProps}
+      {...scrollResponderProps}
       estimatedItemSize={estimatedItemSize}
       itemCount={itemCount}
       onRenderRangeChange={handleRenderRangeChange}
