@@ -2,23 +2,26 @@
 
 package expo.modules.collectionlist
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.LinearSmoothScroller
-import androidx.recyclerview.widget.RecyclerView
+import android.view.animation.DecelerateInterpolator
+import android.widget.ScrollView
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.uimanager.PixelUtil
 import com.facebook.react.uimanager.UIManagerHelper
 import com.facebook.react.uimanager.events.Event
+import com.facebook.react.views.scroll.ReactScrollViewHelper
+import com.facebook.react.views.scroll.ScrollEventType
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import java.util.TreeMap
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -26,20 +29,18 @@ import kotlin.math.roundToInt
 /**
  * The native view of `<CollectionList>`.
  *
- * A `RecyclerView` scrolls the list. Its children are `<CollectionListCell>` views, one for each
- * rendered item. The list does not add them as children; it hosts each one in the RecyclerView item
- * for its index. Items that are not rendered have an estimated height.
+ * It is in the content of a React Native `ScrollView`, and its children are `<CollectionListCell>`
+ * views, one for each rendered item. Yoga lays them out one below the other, with padding above and
+ * below for the items that are not rendered. This view does not move views. It keeps the measured
+ * height of each item, gives JavaScript the padding for each range, and changes the scroll position
+ * when items above the visible rect change height.
  *
- * When an item in the visible rect is not rendered, the list asks JavaScript to render it with a
- * synchronous event, which React renders and mounts on the UI thread. Items in the prerender rect
- * are requested with an asynchronous event.
+ * When rendered items do not cover the visible rect, the list asks JavaScript to render them with a
+ * synchronous event, which React renders and mounts on the UI thread before the frame draws. Items
+ * in the prerender rect are requested with an asynchronous event.
  */
 class CollectionListView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   private val onRenderRangeChange by EventDispatcher<Map<String, Any>>()
-
-  private val recyclerView = RecyclerView(context)
-  private val layoutManager = ListLayoutManager(context)
-  private val adapter = Adapter()
 
   private var itemCount = 0
   private var estimatedItemSize = PixelUtil.toPixelFromDIP(50f)
@@ -49,67 +50,74 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private var heights = IntArray(0)
   private var measuredSum = 0L
   private var measuredCount = 0
+  // `sums[i]` is the height of the items before item `i`, with the estimate for items that are not
+  // measured. It gives the space for items that are not rendered.
+  private var sums = FloatArray(1)
+  private var sumsDirtyFrom = Int.MAX_VALUE
+  private var appliedEstimate = estimatedItemSize
 
-  // React children, in order, and the mounted cells by item index.
-  private val reactChildren = ArrayList<CollectionListCellView>()
+  // Mounted cells, and the mounted cells with an index by index.
+  private val mountedCells = LinkedHashSet<CollectionListCellView>()
   private val cellsByIndex = TreeMap<Int, CollectionListCellView>()
-  // Cells whose height changed since the last update.
-  private val resizedCells = HashSet<CollectionListCellView>()
-  private var needsRemapCells = false
-  private var needsReloadData = false
-  private var needsLayout = false
+  private var lastWidth = 0
+  // True from a change to the cells until the next update.
+  private var cellsChanged = false
+
+  private var scrollView: ScrollView? = null
+  private var lastScrollY = 0
+  private var lastScrollDelta = 0
+
+  // The first visible item, and its top in the scroll view's content. When the item moves (because
+  // items above it changed), the scroll position moves by the same amount.
+  private var anchorCell: CollectionListCellView? = null
+  private var anchorTop = 0
 
   // Last range requests. A request is not sent again until the mounted cells change, so that a
   // request that JavaScript does not fulfill does not repeat every frame.
   private var lastSyncRequest: IntRange? = null
-  // Direction of the last scroll: negative when the content moves down (the user scrolls up).
-  private var lastScrollDy = 0
   private var lastAsyncRequest: IntRange? = null
 
-  // The item that a scroll without animation goes to, until the user drags the list. Items above it
-  // can change height after the scroll, so the list moves to it again after each update.
+  // The item that `scrollToIndex` scrolled to, or -1. Its position is an estimate until it is
+  // rendered, so the list scrolls to it again after each update until something else scrolls it.
   private var scrollTargetIndex = -1
+  private var scrollTargetOffset = 0
+  private var scrollAnimator: ValueAnimator? = null
 
   // `requestLayout` can run in the superclass constructor, before the fields above exist.
   private var isInitialized = false
 
-  // Applies updates in the frame that requested them, before it draws.
+  // Applies updates in each frame, before it draws.
   private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
-    // An update can change the heights of cells again (for example, when cells mount during the
-    // update). Apply those changes too, so that the frame draws the items at their real heights.
+    // A synchronous request mounts cells during the update. Update again, so that the frame draws
+    // them and keeps the anchor in place.
     var passes = 0
-    while (hasPendingUpdates() && passes < MAX_UPDATE_PASSES) {
-      applyUpdates()
+    do {
+      cellsChanged = false
+      update()
       passes++
-    }
+    } while (cellsChanged && passes < MAX_UPDATE_PASSES)
     true
   }
 
-  init {
-    recyclerView.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-    recyclerView.layoutManager = layoutManager
-    recyclerView.adapter = adapter
-    // Items change height when they render. They must not animate.
-    recyclerView.itemAnimator = null
-    recyclerView.setHasFixedSize(true)
-    recyclerView.isVerticalScrollBarEnabled = true
-    recyclerView.addOnScrollListener(
-      object : RecyclerView.OnScrollListener() {
-        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-          if (dy != 0) {
-            lastScrollDy = dy
-          }
-          updateRenderRange()
-        }
-
-        override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
-          if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
-            scrollTargetIndex = -1
-          }
+  private val scrollListener =
+    object : ReactScrollViewHelper.ScrollListener {
+      override fun onScroll(
+        scrollView: ViewGroup?,
+        scrollEventType: ScrollEventType?,
+        xVelocity: Float,
+        yVelocity: Float,
+      ) {
+        if (scrollView === this@CollectionListView.scrollView && scrollEventType == ScrollEventType.BEGIN_DRAG) {
+          // The user scrolls the list.
+          scrollTargetIndex = -1
+          scrollAnimator?.cancel()
         }
       }
-    )
-    addView(recyclerView)
+
+      override fun onLayout(scrollView: ViewGroup?) = Unit
+    }
+
+  init {
     isInitialized = true
   }
 
@@ -123,23 +131,23 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     for (index in newCount until itemCount) {
       setMeasuredHeight(index, -1)
     }
-    heights = heights.copyOf(newCount).also { array ->
-      for (index in itemCount until newCount) {
-        array[index] = -1
+    heights =
+      heights.copyOf(newCount).also { array ->
+        for (index in itemCount until newCount) {
+          array[index] = -1
+        }
       }
-    }
     itemCount = newCount
-    // Cells can mount before the list receives the new item count, so their heights are recorded
-    // again in the next update.
-    needsRemapCells = true
-    needsReloadData = true
-    scheduleUpdate()
+    sumsDirtyFrom = 0
+    scrollTargetIndex = -1
+    cellsDidChange()
   }
 
   fun setEstimatedItemSize(size: Float) {
     if (size > 0) {
       estimatedItemSize = PixelUtil.toPixelFromDIP(size)
-      scheduleUpdate()
+      sumsDirtyFrom = 0
+      cellsDidChange()
     }
   }
 
@@ -147,83 +155,59 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     prerenderRatio = max(0f, ratio)
   }
 
-  fun setShowsVerticalScrollIndicator(shows: Boolean) {
-    recyclerView.isVerticalScrollBarEnabled = shows
-  }
+  // MARK: - Cells
 
-  // MARK: - React children
-
-  val cellCount: Int
-    get() = reactChildren.size
-
-  fun cellAt(index: Int): View? = reactChildren.getOrNull(index)
-
-  fun addCell(cell: CollectionListCellView, index: Int) {
-    reactChildren.add(min(index, reactChildren.size), cell)
+  internal fun cellDidMount(cell: CollectionListCellView) {
+    mountedCells.add(cell)
     cell.list = this
-    mapCell(cell)
     cellsDidChange()
   }
 
-  fun removeCellAt(index: Int) {
-    reactChildren.getOrNull(index)?.let { removeCell(it) }
-  }
-
-  fun removeCell(cell: CollectionListCellView) {
-    reactChildren.remove(cell)
-    if (cellsByIndex[cell.itemIndex] === cell) {
-      cellsByIndex.remove(cell.itemIndex)
-    }
-    resizedCells.remove(cell)
+  internal fun cellDidUnmount(cell: CollectionListCellView) {
+    mountedCells.remove(cell)
     cell.list = null
-    (cell.parent as? ItemContainer)?.host(null)
     cellsDidChange()
   }
 
-  internal fun cellDidChangeIndex(cell: CollectionListCellView) {
-    // Indices can move in any order within a transaction (for example, when an item is inserted
-    // above the others). They are mapped again in the next update.
-    needsRemapCells = true
-    needsReloadData = true
-    cellsDidChange()
-  }
-
-  internal fun cellDidChangeHeight(cell: CollectionListCellView) {
-    // The index of the cell can still change in this transaction, so the height is recorded in the
+  internal fun cellDidChange() {
+    // Fabric lays out the cell, and Expo applies props after layout, so cells are read again in the
     // next update.
-    resizedCells.add(cell)
-    scheduleUpdate()
-  }
-
-  private fun mapCell(cell: CollectionListCellView) {
-    val index = cell.itemIndex
-    if (index < 0) {
-      return
-    }
-    cellsByIndex[index] = cell
-    if (index < itemCount) {
-      setMeasuredHeight(index, cell.height)
-      val holder = recyclerView.findViewHolderForAdapterPosition(index) as? Holder
-      holder?.container?.host(cell)
-    }
+    cellsDidChange()
   }
 
   private fun cellsDidChange() {
+    if (!isInitialized) {
+      return
+    }
     lastSyncRequest = null
     lastAsyncRequest = null
-    scheduleUpdate()
+    cellsChanged = true
+    // React Native views do not pass layout requests up to the window, so an invalidation makes sure
+    // that a traversal runs, and the pre-draw listener updates in this frame.
+    invalidate()
+  }
+
+  /** Maps the mounted cells by index and records their heights. */
+  private fun readCells() {
+    cellsByIndex.clear()
+    for (cell in mountedCells) {
+      val index = cell.itemIndex
+      if (index in 0 until itemCount) {
+        cellsByIndex[index] = cell
+        setMeasuredHeight(index, cell.height)
+      }
+    }
   }
 
   // MARK: - Heights
 
-  /** Returns true if the height changed. */
-  private fun setMeasuredHeight(index: Int, height: Int): Boolean {
+  private fun setMeasuredHeight(index: Int, height: Int) {
     if (index < 0 || index >= heights.size) {
-      return false
+      return
     }
     val oldHeight = heights[index]
     if (oldHeight == height) {
-      return false
+      return
     }
     if (oldHeight >= 0) {
       measuredSum -= oldHeight
@@ -234,197 +218,327 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       measuredCount++
     }
     heights[index] = height
-    return true
+    sumsDirtyFrom = min(sumsDirtyFrom, index)
   }
 
-  private fun estimatedHeight(): Int =
-    if (measuredCount > 0) (measuredSum / measuredCount).toInt() else estimatedItemSize.roundToInt()
-
-  internal fun heightOfItem(index: Int): Int {
-    val height = heights.getOrElse(index) { -1 }
-    return if (height >= 0 && cellsByIndex.containsKey(index)) height else estimatedHeight()
-  }
-
-  // MARK: - Updates
-
-  private fun scheduleUpdate() {
-    if (!isInitialized) {
-      return
+  private fun sums(): FloatArray {
+    val estimate = if (measuredCount > 0) measuredSum.toFloat() / measuredCount else estimatedItemSize
+    // The mean measured height replaces the estimate only after it moves by more than a pixel, so
+    // that each measurement does not change the estimated space.
+    if (abs(estimate - appliedEstimate) > 1f) {
+      appliedEstimate = estimate
+      sumsDirtyFrom = 0
     }
-    needsLayout = true
-    // React Native views do not pass layout requests up to the window, so an invalidation makes
-    // sure that a traversal runs, and the pre-draw listener applies the update in this frame.
-    invalidate()
+    if (sums.size != itemCount + 1) {
+      sums = sums.copyOf(itemCount + 1)
+      sumsDirtyFrom = 0
+    }
+    if (sumsDirtyFrom != Int.MAX_VALUE) {
+      sums[0] = 0f
+      for (index in min(sumsDirtyFrom, itemCount) until itemCount) {
+        val height = heights[index]
+        sums[index + 1] = sums[index] + if (height >= 0) height.toFloat() else appliedEstimate
+      }
+      sumsDirtyFrom = Int.MAX_VALUE
+    }
+    return sums
   }
 
-  override fun requestLayout() {
-    super.requestLayout()
-    scheduleUpdate()
+  // MARK: - Positions
+
+  // Positions are in pixels in this view. Rendered items are where Yoga put them. Items above and
+  // below them are where the measured heights and the estimate put them, starting from the nearest
+  // rendered item.
+
+  private fun topOfItem(index: Int): Float {
+    val sums = sums()
+    val i = index.coerceIn(0, itemCount)
+    if (cellsByIndex.isEmpty()) {
+      return sums[i]
+    }
+    val first = cellsByIndex.firstKey()
+    val last = cellsByIndex.lastKey()
+    return when {
+      i < first -> if (i == 0) 0f else max(0f, cellsByIndex.firstEntry()!!.value.top - (sums[first] - sums[i]))
+      i > last -> cellsByIndex.lastEntry()!!.value.bottom + (sums[i] - sums[last + 1])
+      else -> cellsByIndex[i]?.top?.toFloat() ?: sums[i]
+    }
   }
 
-  override fun onAttachedToWindow() {
-    super.onAttachedToWindow()
-    viewTreeObserver.addOnPreDrawListener(preDrawListener)
-    scheduleUpdate()
+  /** Returns the item at `offset`: the first item whose bottom is below it. */
+  private fun indexOfItemAt(offset: Float): Int {
+    if (itemCount == 0) {
+      return 0
+    }
+    val sums = sums()
+    // The last index in [from, to] whose top (in `sums`) is at or above `sum`.
+    fun search(from: Int, to: Int, sum: Float): Int {
+      var low = from
+      var high = to
+      while (low < high) {
+        val mid = (low + high + 1) ushr 1
+        if (sums[mid] <= sum) low = mid else high = mid - 1
+      }
+      return low
+    }
+    if (cellsByIndex.isEmpty()) {
+      return search(0, itemCount - 1, offset)
+    }
+    val first = cellsByIndex.firstKey()
+    val last = cellsByIndex.lastKey()
+    val renderedTop = cellsByIndex.firstEntry()!!.value.top
+    val renderedBottom = cellsByIndex.lastEntry()!!.value.bottom
+    return when {
+      offset < renderedTop -> if (first == 0) 0 else search(0, first - 1, sums[first] - (renderedTop - offset))
+      offset >= renderedBottom ->
+        if (last == itemCount - 1) last else search(last + 1, itemCount - 1, sums[last + 1] + (offset - renderedBottom))
+      else -> cellsByIndex.entries.firstOrNull { it.value.bottom > offset }?.key ?: last
+    }
   }
 
-  override fun onDetachedFromWindow() {
-    viewTreeObserver.removeOnPreDrawListener(preDrawListener)
-    super.onDetachedFromWindow()
+  private fun spaceBelowItem(index: Int): Float {
+    val sums = sums()
+    val i = index.coerceIn(-1, itemCount - 1)
+    return sums[itemCount] - sums[i + 1]
+  }
+
+  // MARK: - Scroll view
+
+  private fun findScrollView(): ScrollView? {
+    var parent = parent
+    while (parent != null) {
+      if (parent is ScrollView) {
+        return parent
+      }
+      parent = parent.parent
+    }
+    return null
+  }
+
+  /** The top of this view in the scroll view's content. */
+  private fun topInScrollContent(scrollView: ScrollView): Int {
+    var top = 0
+    var view: View = this
+    while (view.parent !== scrollView) {
+      top += view.top
+      view = view.parent as? View ?: return top
+    }
+    return top + view.top
+  }
+
+  private fun scrollListTo(y: Int, preserveMomentum: Boolean) {
+    val scrollView = scrollView ?: return
+    val smooth = scrollView as? ReactScrollViewHelper.HasSmoothScroll
+    if (preserveMomentum && smooth != null) {
+      smooth.scrollToPreservingMomentum(scrollView.scrollX, y)
+    } else {
+      scrollView.scrollTo(scrollView.scrollX, y)
+    }
+    lastScrollY = scrollView.scrollY
   }
 
   /**
-   * Applies cell, index and height changes, and lays out the RecyclerView.
-   *
-   * One item keeps its position on screen, so content does not jump. When the list scrolls up, it
-   * is the first fully visible item that did not change, and items that render above it grow
-   * upwards. Otherwise, it is the first visible item.
+   * Stops a fling. `ScrollView` has no method for it: `smoothScrollBy` starts an animation if the
+   * last scroll was more than 250 ms ago, and stops the current one otherwise. The first call can
+   * start an animation of length zero, which would keep the scroll position, so the second call
+   * stops it.
    */
-  private fun hasPendingUpdates(): Boolean =
-    needsLayout || needsRemapCells || needsReloadData || resizedCells.isNotEmpty()
-
-  private fun applyUpdates() {
-    if (!hasPendingUpdates()) {
-      return
-    }
-    needsLayout = false
-
-    val changedIndices = HashSet<Int>()
-    if (needsRemapCells) {
-      needsRemapCells = false
-      cellsByIndex.clear()
-      for (cell in reactChildren) {
-        val index = cell.itemIndex
-        if (index in 0 until itemCount && setMeasuredHeight(index, cell.height)) {
-          changedIndices.add(index)
-        }
-        mapCell(cell)
-      }
-      resizedCells.clear()
-    } else {
-      for (cell in resizedCells) {
-        val index = cell.itemIndex
-        if (cellsByIndex[index] === cell && setMeasuredHeight(index, cell.height)) {
-          changedIndices.add(index)
-        }
-      }
-      resizedCells.clear()
-    }
-
-    if (scrollTargetIndex in 0 until itemCount) {
-      // The scroll target replaces the anchor.
-      layoutManager.scrollToPositionWithOffset(scrollTargetIndex, 0)
-    } else if (changedIndices.isNotEmpty() || needsReloadData) {
-      keepAnchor(changedIndices)
-    }
-    if (needsReloadData) {
-      needsReloadData = false
-      adapter.notifyDataSetChanged()
-    } else {
-      for (index in changedIndices) {
-        recyclerView.findViewHolderForAdapterPosition(index)?.itemView?.requestLayout()
-      }
-    }
-
-    if (width > 0 && height > 0) {
-      measureAndLayout()
-    }
-    updateRenderRange()
+  private fun stopFling(scrollView: ScrollView) {
+    scrollView.smoothScrollBy(0, 0)
+    scrollView.smoothScrollBy(0, 0)
   }
 
-  private fun keepAnchor(changedIndices: Set<Int>) {
-    if (lastScrollDy >= 0 || recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
-      val child = recyclerView.getChildAt(0) ?: return
-      val position = recyclerView.getChildAdapterPosition(child)
-      if (position != RecyclerView.NO_POSITION) {
-        layoutManager.scrollToPositionWithOffset(position, layoutManager.getDecoratedTop(child) - recyclerView.paddingTop)
-      }
-      return
-    }
-    for (childIndex in 0 until recyclerView.childCount) {
-      val child = recyclerView.getChildAt(childIndex)
-      val position = recyclerView.getChildAdapterPosition(child)
-      if (position == RecyclerView.NO_POSITION || position in changedIndices) {
-        continue
-      }
-      val top = layoutManager.getDecoratedTop(child)
-      if (top >= recyclerView.paddingTop || childIndex == recyclerView.childCount - 1) {
-        layoutManager.scrollToPositionWithOffset(position, top - recyclerView.paddingTop)
+  private fun contentOffsetForItem(index: Int, scrollView: ScrollView): Int {
+    val top = topInScrollContent(scrollView) + topOfItem(index).roundToInt()
+    val content = scrollView.getChildAt(0)
+    val maxOffset = max(0, (content?.height ?: 0) - scrollView.height + scrollView.paddingBottom)
+    return top.coerceIn(0, maxOffset)
+  }
+
+  /** The first visible item becomes the anchor. */
+  private fun updateAnchor(scrollView: ScrollView) {
+    anchorCell = null
+    val hostTop = topInScrollContent(scrollView)
+    val visibleTop = scrollView.scrollY - hostTop
+    for (cell in cellsByIndex.values) {
+      if (cell.bottom > visibleTop) {
+        anchorCell = cell
+        anchorTop = hostTop + cell.top
         return
       }
     }
   }
 
+  // MARK: - Updates
+
+  override fun onAttachedToWindow() {
+    super.onAttachedToWindow()
+    viewTreeObserver.addOnPreDrawListener(preDrawListener)
+    ReactScrollViewHelper.addScrollListener(scrollListener)
+    scrollView = null
+    cellsDidChange()
+  }
+
+  override fun onDetachedFromWindow() {
+    viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+    ReactScrollViewHelper.removeScrollListener(scrollListener)
+    scrollAnimator?.cancel()
+    scrollView = null
+    super.onDetachedFromWindow()
+  }
+
+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+    setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
+  }
+
+  override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+    // Fabric lays out the cells.
+    if (changed) {
+      cellsDidChange()
+    }
+  }
+
+  private fun update() {
+    if (width != lastWidth) {
+      lastWidth = width
+      // Mounted items measure again at the new width. Other measurements are out of date.
+      for (index in 0 until itemCount) {
+        setMeasuredHeight(index, -1)
+      }
+    }
+    readCells()
+    val scrollView = scrollView ?: findScrollView()?.also { scrollView = it; lastScrollY = it.scrollY } ?: return
+
+    val scrollY = scrollView.scrollY
+    if (scrollY != lastScrollY) {
+      lastScrollDelta = scrollY - lastScrollY
+      lastScrollY = scrollY
+      if (scrollTargetIndex >= 0 && scrollTargetOffset >= 0 && scrollAnimator == null && abs(scrollY - scrollTargetOffset) > 1) {
+        // Something else scrolled the list.
+        scrollTargetIndex = -1
+      }
+    } else {
+      lastScrollDelta = 0
+    }
+
+    if (scrollAnimator != null) {
+      // The animation moves to the item. The anchor waits for it.
+    } else if (scrollTargetIndex >= 0) {
+      // The scroll target replaces the anchor.
+      scrollTargetOffset = contentOffsetForItem(scrollTargetIndex, scrollView)
+      if (scrollTargetOffset != scrollView.scrollY) {
+        scrollListTo(scrollTargetOffset, preserveMomentum = false)
+      }
+    } else {
+      val anchor = anchorCell
+      if (anchor != null && anchor.parent === this && mountedCells.contains(anchor)) {
+        val delta = topInScrollContent(scrollView) + anchor.top - anchorTop
+        if (delta != 0) {
+          scrollListTo(scrollView.scrollY + delta, preserveMomentum = true)
+        }
+      }
+    }
+    updateAnchor(scrollView)
+    updateRenderRange(scrollView)
+  }
+
   // MARK: - Render range
 
-  private fun isRangeMounted(range: IntRange): Boolean = range.all { cellsByIndex.containsKey(it) }
+  private fun rangeOfItems(top: Float, bottom: Float): IntRange = indexOfItemAt(top)..indexOfItemAt(bottom)
 
-  /** Returns the range from `first` to `last`, extended by `distance` pixels on each side. */
-  private fun extendRange(first: Int, last: Int, distance: Float): IntRange {
-    var start = first
-    var covered = 0f
-    while (start > 0 && covered < distance) {
-      start--
-      covered += heightOfItem(start)
+  /**
+   * Sends a range request. A synchronous request also gives the range that rendered items can stay
+   * in (`keep`): JavaScript keeps the rendered items next to the request, but not outside it.
+   */
+  private fun dispatchRange(range: IntRange, sync: Boolean, keep: IntRange = range) {
+    val top = PixelUtil.toDIPFromPixel(topOfItem(range.first)).toDouble()
+    val bottom = PixelUtil.toDIPFromPixel(spaceBelowItem(range.last)).toDouble()
+    if (sync) {
+      val reactContext = context as? ReactContext ?: return
+      val surfaceId = UIManagerHelper.getSurfaceId(this)
+      val keepTop = PixelUtil.toDIPFromPixel(topOfItem(keep.first)).toDouble()
+      val keepBottom = PixelUtil.toDIPFromPixel(spaceBelowItem(keep.last)).toDouble()
+      UIManagerHelper.getEventDispatcher(reactContext)
+        ?.dispatchEvent(
+          SyncRenderRangeChangeEvent(
+            surfaceId, id, range.first, range.last, top, bottom, keep.first, keep.last, keepTop, keepBottom
+          )
+        )
+    } else {
+      onRenderRangeChange(
+        mapOf("first" to range.first, "last" to range.last, "top" to top, "bottom" to bottom, "sync" to false)
+      )
     }
-    var end = last
-    covered = 0f
-    while (end < itemCount - 1 && covered < distance) {
-      end++
-      covered += heightOfItem(end)
-    }
-    return start..end
   }
 
   /**
    * Requests the items that the visible and prerender rects need.
    *
-   * - If an item in the visible rect is not mounted, the request is synchronous.
-   * - Otherwise, if less than half of the prerender distance is mounted, or far more than the
-   *   prerender rect is mounted, the request is asynchronous: it asks for the whole prerender rect,
+   * - If rendered items do not cover the visible rect, the request is synchronous.
+   * - Otherwise, if less than half of the prerender distance is rendered, or far more than the
+   *   prerender rect is rendered, the request is asynchronous: it asks for the whole prerender rect,
    *   which also unmounts items outside it.
    */
-  internal fun updateRenderRange() {
-    if (itemCount == 0 || !isAttachedToWindow || recyclerView.height <= 0) {
+  private fun updateRenderRange(scrollView: ScrollView) {
+    if (itemCount == 0 || scrollView.height <= 0 || width <= 0) {
       return
     }
-    val first = layoutManager.findFirstVisibleItemPosition()
-    val last = layoutManager.findLastVisibleItemPosition()
-    if (first == RecyclerView.NO_POSITION || last == RecyclerView.NO_POSITION) {
+    val visibleTop = (scrollView.scrollY - topInScrollContent(scrollView)).toFloat()
+    // A fling moves the scroll view when it draws, after this update. Cover the distance that it
+    // moved in the last frame too, in the direction that it moves. After a slow frame that distance
+    // is large, and a larger request makes the next frame slower, so it is at most one screen.
+    val ahead = min(abs(lastScrollDelta) * 1.5f, scrollView.height.toFloat())
+    val top = max(0f, visibleTop - if (lastScrollDelta < 0) ahead else 0f)
+    val bottom = min(height.toFloat(), visibleTop + scrollView.height + if (lastScrollDelta > 0) ahead else 0f)
+    if (bottom <= top) {
+      // The list is not visible.
       return
     }
 
-    if (!isRangeMounted(first..last)) {
+    var covered = cellsByIndex.isNotEmpty()
+    if (covered && cellsByIndex.firstKey() > 0) {
+      covered = cellsByIndex.firstEntry()!!.value.top <= top + 1
+    }
+    if (covered && cellsByIndex.lastKey() < itemCount - 1) {
+      covered = cellsByIndex.lastEntry()!!.value.bottom >= bottom - 1
+    }
+
+    val distance = scrollView.height * prerenderRatio
+    val prerender = rangeOfItems(top - distance, bottom + distance)
+
+    if (!covered) {
+      // Synchronous updates render in the next frame, and during a fling the asynchronous prerender
+      // does not commit between them. Also request half a screen in the direction of the scroll, so
+      // that the next frames do not need a synchronous update each.
+      val extra = scrollView.height * SYNC_AHEAD_RATIO
+      val visible = rangeOfItems(
+        max(0f, top - if (lastScrollDelta < 0) extra else 0f),
+        min(height.toFloat(), bottom + if (lastScrollDelta > 0) extra else 0f),
+      )
       // Include one more item on each side, so that a small scroll does not need another
       // synchronous request.
-      val request = max(0, first - 1)..min(itemCount - 1, last + 1)
+      val request = max(0, visible.first - 1)..min(itemCount - 1, visible.last + 1)
       if (request != lastSyncRequest) {
         lastSyncRequest = request
-        dispatchSyncRenderRangeChange(request)
+        // Rendered items outside the prerender rect unmount in the same update, so that
+        // synchronous updates do not make the rendered range larger and slower to render.
+        val keep = min(request.first, prerender.first)..max(request.last, prerender.last)
+        dispatchRange(request, sync = true, keep = keep)
       }
       return
     }
 
-    val distance = recyclerView.height * prerenderRatio
-    val prerender = extendRange(first, last, distance)
-    val minimum = extendRange(first, last, distance / 2)
-    val mountedFirst = cellsByIndex.firstKey()
-    val mountedLast = cellsByIndex.lastKey()
-    val needsMore = mountedFirst > minimum.first || mountedLast < minimum.last
-    val mountedSize = mountedLast - mountedFirst + 1
+    val minimum = rangeOfItems(top - distance / 2, bottom + distance / 2)
+    val renderedFirst = cellsByIndex.firstKey()
+    val renderedLast = cellsByIndex.lastKey()
+    val needsMore = renderedFirst > minimum.first || renderedLast < minimum.last
+    val renderedSize = renderedLast - renderedFirst + 1
     val prerenderSize = prerender.last - prerender.first + 1
-    val needsTrim = mountedSize > 2 * prerenderSize + 4
+    val needsTrim = renderedSize > 2 * prerenderSize + 4
     if ((needsMore || needsTrim) && prerender != lastAsyncRequest) {
       lastAsyncRequest = prerender
-      onRenderRangeChange(mapOf("first" to prerender.first, "last" to prerender.last, "sync" to false))
+      dispatchRange(prerender, sync = false)
     }
-  }
-
-  private fun dispatchSyncRenderRangeChange(range: IntRange) {
-    val reactContext = context as? ReactContext ?: return
-    val surfaceId = UIManagerHelper.getSurfaceId(this)
-    UIManagerHelper.getEventDispatcher(reactContext)
-      ?.dispatchEvent(SyncRenderRangeChangeEvent(surfaceId, id, range.first, range.last))
   }
 
   // MARK: - Commands
@@ -434,120 +548,65 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       return
     }
     val target = index.coerceIn(0, itemCount - 1)
-    // An animated scroll goes to the estimated position only. Moving the target while the animation
-    // runs would make it jump.
-    scrollTargetIndex = if (animated) -1 else target
-    if (animated) {
-      recyclerView.stopScroll()
-      // A smooth scroll moves at a fixed speed and lays out every item that it passes, so a far
-      // target takes a long time. Jump without animation to about one screen from the target, and
-      // animate only the rest.
-      val first = layoutManager.findFirstVisibleItemPosition()
-      val last = layoutManager.findLastVisibleItemPosition()
-      if (first != RecyclerView.NO_POSITION && last != RecyclerView.NO_POSITION) {
-        val screen = last - first + 1
-        val start =
-          when {
-            target > last + screen -> target - screen
-            target < first - screen -> target + screen
-            else -> -1
-          }
-        if (start >= 0) {
-          layoutManager.scrollToPositionWithOffset(start, 0)
-          if (width > 0 && height > 0) {
-            measureAndLayout()
-          }
+    scrollAnimator?.cancel()
+    val scrollView = scrollView ?: findScrollView()?.also { scrollView = it }
+    scrollView?.let { stopFling(it) }
+    if (scrollView == null || scrollView.height == 0 || !animated) {
+      // The next update scrolls to the target, also when the list is not laid out yet.
+      scrollTargetIndex = target
+      scrollTargetOffset = -1
+      cellsDidChange()
+      return
+    }
+
+    // A long animation passes many items that are not rendered. Jump without animation to one
+    // screen from the target, and animate only that screen.
+    scrollTargetIndex = -1
+    val offset = scrollView.scrollY
+    val estimate = contentOffsetForItem(target, scrollView)
+    val screen = scrollView.height
+    if (screen > 0 && abs(estimate - offset) > 2 * screen) {
+      scrollListTo(if (estimate > offset) estimate - screen else estimate + screen, preserveMomentum = false)
+    }
+    // The animation goes to the position of the item in each frame, which changes as items above it
+    // render, and then keeps the item there.
+    val start = scrollView.scrollY
+    scrollAnimator =
+      ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = SCROLL_ANIMATION_MS
+        interpolator = DecelerateInterpolator(1.5f)
+        addUpdateListener { animator ->
+          val end = contentOffsetForItem(target, scrollView)
+          scrollListTo((start + (end - start) * animator.animatedFraction).roundToInt(), preserveMomentum = false)
         }
+        addListener(
+          object : android.animation.AnimatorListenerAdapter() {
+            private var cancelled = false
+
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+              cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+              if (scrollAnimator === animation) {
+                scrollAnimator = null
+              }
+              if (!cancelled) {
+                scrollTargetIndex = target
+                scrollTargetOffset = contentOffsetForItem(target, scrollView)
+                cellsDidChange()
+              }
+            }
+          }
+        )
+        start()
       }
-      val scroller = object : LinearSmoothScroller(context) {
-        override fun getVerticalSnapPreference(): Int = SNAP_TO_START
-      }
-      scroller.targetPosition = target
-      layoutManager.startSmoothScroll(scroller)
-    } else {
-      recyclerView.stopScroll()
-      layoutManager.scrollToPositionWithOffset(target, 0)
-    }
-  }
-
-  // MARK: - RecyclerView
-
-  private inner class ListLayoutManager(context: Context) : LinearLayoutManager(context) {
-    override fun supportsPredictiveItemAnimations(): Boolean = false
-
-    override fun onLayoutCompleted(state: RecyclerView.State?) {
-      super.onLayoutCompleted(state)
-      updateRenderRange()
-    }
-  }
-
-  /**
-   * A RecyclerView item that hosts the view of one rendered item. Fabric lays out that view, so
-   * the container does not lay out its child; it only takes the height of its item.
-   */
-  internal inner class ItemContainer(context: Context) : ViewGroup(context) {
-    var index = -1
-
-    fun host(cell: CollectionListCellView?) {
-      val current = if (childCount > 0) getChildAt(0) else null
-      if (current === cell) {
-        return
-      }
-      if (current != null) {
-        removeViewInLayout(current)
-      }
-      if (cell != null) {
-        (cell.parent as? ItemContainer)?.host(null)
-        addViewInLayout(cell, 0, generateDefaultLayoutParams(), true)
-      }
-      requestLayout()
-      invalidate()
-    }
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-      setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), heightOfItem(index))
-    }
-
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-      // Fabric lays out the item view.
-    }
-
-    override fun generateDefaultLayoutParams(): LayoutParams =
-      LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-  }
-
-  private class Holder(val container: ItemContainer) : RecyclerView.ViewHolder(container)
-
-  private inner class Adapter : RecyclerView.Adapter<Holder>() {
-    override fun getItemCount(): Int = this@CollectionListView.itemCount
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-      val container = ItemContainer(parent.context)
-      container.layoutParams =
-        RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT)
-      return Holder(container)
-    }
-
-    override fun onBindViewHolder(holder: Holder, position: Int) {
-      holder.container.index = position
-      holder.container.host(cellsByIndex[position])
-    }
-
-    // RecyclerView can bind a holder ahead of time (prefetch) and attach it later without binding it
-    // again. The cell of its item can mount in between, so the holder takes it when it attaches.
-    override fun onViewAttachedToWindow(holder: Holder) {
-      val index = holder.container.index
-      holder.container.host(cellsByIndex[index])
-    }
-
-    override fun onViewRecycled(holder: Holder) {
-      holder.container.host(null)
-      holder.container.index = -1
-    }
   }
 }
 
 private const val MAX_UPDATE_PASSES = 3
+private const val SYNC_AHEAD_RATIO = 0.5f
+private const val SCROLL_ANIMATION_MS = 350L
 
 /**
  * The synchronous render range request. React Native dispatches a synchronous event with a discrete
@@ -558,6 +617,12 @@ private class SyncRenderRangeChangeEvent(
   viewTag: Int,
   private val first: Int,
   private val last: Int,
+  private val top: Double,
+  private val bottom: Double,
+  private val keepFirst: Int,
+  private val keepLast: Int,
+  private val keepTop: Double,
+  private val keepBottom: Double,
 ) : Event<SyncRenderRangeChangeEvent>(surfaceId, viewTag) {
   override fun getEventName(): String = "topRenderRangeChange"
 
@@ -567,6 +632,12 @@ private class SyncRenderRangeChangeEvent(
     Arguments.createMap().apply {
       putInt("first", first)
       putInt("last", last)
+      putDouble("top", top)
+      putDouble("bottom", bottom)
+      putInt("keepFirst", keepFirst)
+      putInt("keepLast", keepLast)
+      putDouble("keepTop", keepTop)
+      putDouble("keepBottom", keepBottom)
       putBoolean("sync", true)
     }
 

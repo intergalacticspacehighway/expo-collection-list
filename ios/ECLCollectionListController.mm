@@ -3,8 +3,11 @@
 #import "ECLCollectionListController.h"
 
 #import <ExpoModulesCore/ExpoFabricViewObjC.h>
+#import <React/RCTScrollViewComponentView.h>
 #import <jsi/jsi.h>
 #import <react/renderer/core/EventEmitter.h>
+
+#import <objc/runtime.h>
 
 #import <algorithm>
 #import <cmath>
@@ -13,11 +16,19 @@
 
 using namespace facebook;
 
-static NSString *const ECLReuseIdentifier = @"ECLCollectionListHostCell";
-
 // The mean measured height replaces the estimate only after it moves by more
-// than this, so that each measurement does not move every unmeasured item.
+// than this, so that each measurement does not change the estimated space.
 static const CGFloat ECLEstimateTolerance = 0.5;
+
+// Moves smaller than this are not corrected, so that rounding does not move
+// the scroll position.
+static const CGFloat ECLAnchorTolerance = 0.25;
+
+// A mounted item goes into the host view when it is nearer than this to the
+// visible rect, and out of it when it is farther than the detach distance, in
+// heights of the scroll view.
+static const CGFloat ECLAttachDistance = 0.5;
+static const CGFloat ECLDetachDistance = 1;
 
 namespace {
 
@@ -57,7 +68,14 @@ const IndexRange kEmptyRange{};
  */
 @interface ExpoFabricViewObjC (ECLCollectionList)
 - (BOOL)ecl_hasEventEmitter;
-- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first last:(int)last;
+- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first
+                                              last:(int)last
+                                               top:(double)top
+                                            bottom:(double)bottom
+                                         keepFirst:(int)keepFirst
+                                          keepLast:(int)keepLast
+                                           keepTop:(double)keepTop
+                                        keepBottom:(double)keepBottom;
 @end
 
 @implementation ExpoFabricViewObjC (ECLCollectionList)
@@ -67,7 +85,14 @@ const IndexRange kEmptyRange{};
   return _eventEmitter != nullptr;
 }
 
-- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first last:(int)last
+- (void)ecl_dispatchSyncRenderRangeChangeWithFirst:(int)first
+                                              last:(int)last
+                                               top:(double)top
+                                            bottom:(double)bottom
+                                         keepFirst:(int)keepFirst
+                                          keepLast:(int)keepLast
+                                           keepTop:(double)keepTop
+                                        keepBottom:(double)keepBottom
 {
   if (!_eventEmitter) {
     return;
@@ -75,13 +100,19 @@ const IndexRange kEmptyRange{};
   const react::EventEmitter &emitter = *_eventEmitter;
   // A discrete event renders in React's sync lane, and `experimental_flushSync`
   // asks the event beat to run it on the main thread before the frame commits.
-  emitter.experimental_flushSync([&emitter, first, last]() {
+  emitter.experimental_flushSync([&]() {
     emitter.dispatchEvent(
         "renderRangeChange",
-        [first, last](jsi::Runtime &runtime) {
+        [=](jsi::Runtime &runtime) {
           auto payload = jsi::Object(runtime);
           payload.setProperty(runtime, "first", first);
           payload.setProperty(runtime, "last", last);
+          payload.setProperty(runtime, "top", top);
+          payload.setProperty(runtime, "bottom", bottom);
+          payload.setProperty(runtime, "keepFirst", keepFirst);
+          payload.setProperty(runtime, "keepLast", keepLast);
+          payload.setProperty(runtime, "keepTop", keepTop);
+          payload.setProperty(runtime, "keepBottom", keepBottom);
           payload.setProperty(runtime, "sync", true);
           return payload;
         },
@@ -91,147 +122,113 @@ const IndexRange kEmptyRange{};
 
 @end
 
-#pragma mark - Layout
+#pragma mark - Clipping
 
-@protocol ECLCollectionListLayoutSource <NSObject>
-- (NSInteger)layoutItemCount;
-- (CGFloat)layoutTopOfItemAtIndex:(NSInteger)index;
-- (CGFloat)layoutContentHeight;
-- (NSInteger)layoutIndexOfItemAtOffset:(CGFloat)offset;
+@interface UIView (ECLClipping)
+- (void)updateClippedSubviewsWithClipRect:(CGRect)clipRect relativeToView:(UIView *)clipView;
 @end
 
 /*
- * A single column layout. It reads item positions from the list, which keeps
- * them as prefix sums of item heights.
+ * The scroll view sends `updateClippedSubviewsWithClipRect:relativeToView:`
+ * (for `removeClippedSubviews`) to every view in its content after each mount
+ * and after each scroll of 50 points. Each view converts the rect and sends it
+ * to its subviews, so with many items this takes much of each frame. The list
+ * does not send it to its items: a view in an item that sets
+ * `removeClippedSubviews` does not clip again when the list scrolls.
  */
-@interface ECLCollectionListLayout : UICollectionViewLayout
-@property (nonatomic, weak) id<ECLCollectionListLayoutSource> source;
-@end
+static void ECLUpdateClippedSubviews(UIView *self, SEL _cmd, CGRect clipRect, UIView *clipView) {}
 
-@implementation ECLCollectionListLayout
-
-- (CGSize)collectionViewContentSize
+static void ECLInstallClipping(Class hostClass)
 {
-  return CGSizeMake(self.collectionView.bounds.size.width, [_source layoutContentHeight]);
-}
-
-- (UICollectionViewLayoutAttributes *)_attributesForItemAtIndex:(NSInteger)index width:(CGFloat)width
-{
-  UICollectionViewLayoutAttributes *attributes = [UICollectionViewLayoutAttributes
-      layoutAttributesForCellWithIndexPath:[NSIndexPath indexPathForItem:index inSection:0]];
-  CGFloat top = [_source layoutTopOfItemAtIndex:index];
-  CGFloat bottom = [_source layoutTopOfItemAtIndex:index + 1];
-  attributes.frame = CGRectMake(0, top, width, std::max<CGFloat>(0, bottom - top));
-  return attributes;
-}
-
-- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect
-{
-  NSInteger count = [_source layoutItemCount];
-  if (count == 0) {
-    return @[];
-  }
-  CGFloat width = self.collectionView.bounds.size.width;
-  CGFloat maxY = CGRectGetMaxY(rect);
-  NSMutableArray<UICollectionViewLayoutAttributes *> *result = [NSMutableArray new];
-  for (NSInteger index = [_source layoutIndexOfItemAtOffset:CGRectGetMinY(rect)]; index < count; index++) {
-    if ([_source layoutTopOfItemAtIndex:index] >= maxY) {
-      break;
-    }
-    [result addObject:[self _attributesForItemAtIndex:index width:width]];
-  }
-  return result;
-}
-
-- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath
-{
-  if (indexPath.item < 0 || indexPath.item >= [_source layoutItemCount]) {
-    return nil;
-  }
-  return [self _attributesForItemAtIndex:indexPath.item width:self.collectionView.bounds.size.width];
-}
-
-- (BOOL)shouldInvalidateLayoutForBoundsChange:(CGRect)newBounds
-{
-  return newBounds.size.width != self.collectionView.bounds.size.width;
-}
-
-@end
-
-#pragma mark - Host cell
-
-/*
- * A `UICollectionViewCell` that hosts the view of one rendered item. A cell
- * that is reused for another index hosts that item's view instead, if it is
- * rendered, and is empty until it is.
- */
-@interface ECLCollectionListHostCell : UICollectionViewCell
-- (void)hostItemView:(nullable UIView *)itemView;
-@end
-
-@implementation ECLCollectionListHostCell {
-  __weak UIView *_itemView;
-}
-
-- (instancetype)initWithFrame:(CGRect)frame
-{
-  if ((self = [super initWithFrame:frame]) != nil) {
-    self.clipsToBounds = NO;
-    self.contentView.clipsToBounds = NO;
-  }
-  return self;
-}
-
-- (void)hostItemView:(nullable UIView *)itemView
-{
-  if (_itemView == itemView && itemView.superview == self.contentView) {
-    return;
-  }
-  if (_itemView != nil && _itemView.superview == self.contentView) {
-    [_itemView removeFromSuperview];
-  }
-  _itemView = itemView;
-  if (itemView != nil) {
-    // This also removes the view from the cell that hosted it before.
-    [self.contentView addSubview:itemView];
+  SEL selector = @selector(updateClippedSubviewsWithClipRect:relativeToView:);
+  Method method = class_getInstanceMethod(hostClass, selector);
+  if (method != nullptr) {
+    // Adds the method to the host class only. It fails if the class has it.
+    class_addMethod(hostClass, selector, (IMP)ECLUpdateClippedSubviews, method_getTypeEncoding(method));
   }
 }
 
-@end
-
-#pragma mark - Collection view
-
-/*
- * A drag that starts on a control (for example, a single line `TextInput` or a
- * `Switch`) scrolls the list, as in a React Native `ScrollView`. A plain
- * `UICollectionView` does not cancel touches in a `UIControl`, so the drag
- * would not scroll.
- */
-@interface ECLCollectionView : UICollectionView
-@end
-
-@implementation ECLCollectionView
-
-- (BOOL)touchesShouldCancelInContentView:(UIView *)view
-{
-  return YES;
-}
-
-@end
-
-#pragma mark - Controller
+#pragma mark - Cell frames
 
 typedef UIView<ECLCollectionListCell> ECLCell;
 
-@interface ECLCollectionListController () <
-    UICollectionViewDataSource,
-    UICollectionViewDelegate,
-    ECLCollectionListLayoutSource>
+@interface ECLCollectionListController ()
+- (void)_cellFrameDidChange;
+@end
+
+/*
+ * Fabric sets the frame of a view with `center` and `bounds`. An item that is
+ * not in the host view does not lay out, so the cell class tells the
+ * controller about each change of its frame. The added methods call the
+ * methods of the superclass.
+ */
+static IMP ECLSuperSetCenter = nullptr;
+static IMP ECLSuperSetBounds = nullptr;
+
+static void ECLCellSetCenter(UIView<ECLCollectionListCell> *self, SEL _cmd, CGPoint center)
+{
+  BOOL changed = !CGPointEqualToPoint(self.center, center);
+  ((void (*)(id, SEL, CGPoint))ECLSuperSetCenter)(self, _cmd, center);
+  if (changed) {
+    [self.controller _cellFrameDidChange];
+  }
+}
+
+static void ECLCellSetBounds(UIView<ECLCollectionListCell> *self, SEL _cmd, CGRect bounds)
+{
+  BOOL changed = !CGSizeEqualToSize(self.bounds.size, bounds.size);
+  ((void (*)(id, SEL, CGRect))ECLSuperSetBounds)(self, _cmd, bounds);
+  if (changed) {
+    [self.controller _cellFrameDidChange];
+  }
+}
+
+static void ECLInstallCellFrameObserver(Class cellClass)
+{
+  static NSMutableSet<Class> *installedClasses = [NSMutableSet new];
+  if ([installedClasses containsObject:cellClass]) {
+    return;
+  }
+  [installedClasses addObject:cellClass];
+  Class superclass = class_getSuperclass(cellClass);
+  SEL setCenter = @selector(setCenter:);
+  SEL setBounds = @selector(setBounds:);
+  IMP superSetCenter = class_getMethodImplementation(superclass, setCenter);
+  IMP superSetBounds = class_getMethodImplementation(superclass, setBounds);
+  // All cells have the same superclass methods (the `UIView` methods). If a
+  // class has other methods, its frames are read only when the host lays out.
+  if ((ECLSuperSetCenter != nullptr && ECLSuperSetCenter != superSetCenter) ||
+      (ECLSuperSetBounds != nullptr && ECLSuperSetBounds != superSetBounds)) {
+    return;
+  }
+  ECLSuperSetCenter = superSetCenter;
+  ECLSuperSetBounds = superSetBounds;
+  class_addMethod(
+      cellClass,
+      setCenter,
+      (IMP)ECLCellSetCenter,
+      method_getTypeEncoding(class_getInstanceMethod(superclass, setCenter)));
+  class_addMethod(
+      cellClass,
+      setBounds,
+      (IMP)ECLCellSetBounds,
+      method_getTypeEncoding(class_getInstanceMethod(superclass, setBounds)));
+}
+
+#pragma mark - Controller
+
+static BOOL ECLIsInVerticalRange(CGRect frame, CGRect rect)
+{
+  return CGRectGetMaxY(frame) >= CGRectGetMinY(rect) && CGRectGetMinY(frame) <= CGRectGetMaxY(rect);
+}
+
+@interface ECLCollectionListController () <UIScrollViewDelegate>
 @end
 
 @implementation ECLCollectionListController {
   __weak ExpoFabricViewObjC *_hostView;
-  ECLCollectionListLayout *_layout;
+  __weak RCTScrollViewComponentView *_scrollComponentView;
+  __weak UIScrollView *_scrollView;
 
   NSInteger _itemCount;
   CGFloat _estimatedItemSize;
@@ -239,24 +236,30 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 
   // Measured height of each item, or a negative value if it is not measured.
   std::vector<CGFloat> _heights;
-  // `_tops[i]` is the top of item `i`; `_tops[_itemCount]` is the content height.
-  std::vector<CGFloat> _tops;
-  // First index of `_tops` that is out of date, or `NSIntegerMax`.
-  NSInteger _topsDirtyFrom;
+  // `_sums[i]` is the height of the items before item `i`, with the estimate
+  // for items that are not measured. It gives the space for items that are
+  // not rendered.
+  std::vector<CGFloat> _sums;
+  // First index of `_sums` that is out of date, or `NSIntegerMax`.
+  NSInteger _sumsDirtyFrom;
   CGFloat _measuredSum;
   NSInteger _measuredCount;
   // The height used for items that are not measured.
   CGFloat _appliedEstimate;
 
-  // Mounted cells by item index.
-  std::map<NSInteger, __strong ECLCell *> _cellsByIndex;
+  // Mounted cells, and the mounted cells with an index by index.
   NSMutableSet<ECLCell *> *_mountedCells;
-  // Cells whose height changed since the last layout update.
-  NSMutableSet<ECLCell *> *_resizedCells;
-  BOOL _needsReloadData;
-  BOOL _needsRemapCells;
-  BOOL _needsLayoutUpdate;
+  std::map<NSInteger, __strong ECLCell *> _cellsByIndex;
   CGFloat _lastWidth;
+
+  // The first visible item, and its top in the scroll view's content. When
+  // the item moves (because items above it changed), the scroll position
+  // moves by the same amount.
+  __weak ECLCell *_anchorCell;
+  CGFloat _anchorTop;
+  // True from a change to the cells until the host lays out. The anchor does
+  // not change in between, so that the layout sees how far it moved.
+  BOOL _cellsChanged;
 
   // Last range requests. A request is not sent again until the mounted cells
   // change, so that a request JavaScript does not fulfill does not repeat
@@ -265,12 +268,18 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   IndexRange _lastAsyncRequest;
 
   // Item that `scrollToIndex` scrolled to, or -1. Its position is an estimate
-  // until it is measured, so the list scrolls to it again after each layout
-  // update until the user scrolls.
+  // until it is rendered, so the list scrolls to it again after each layout
+  // until something else scrolls the list.
   NSInteger _scrollTargetIndex;
+  CGFloat _scrollTargetOffset;
   // Item that an animated `scrollToIndex` scrolls to, or -1. When the
   // animation ends, it becomes the scroll target.
   NSInteger _animatedTargetIndex;
+  // True while the controller sets the content offset.
+  BOOL _isSettingOffset;
+
+  // The text input that has focus. Its item stays in the host view.
+  __weak UIView *_focusedView;
 }
 
 - (instancetype)initWithHostView:(UIView *)hostView
@@ -280,48 +289,52 @@ typedef UIView<ECLCollectionListCell> ECLCell;
         [hostView isKindOfClass:[ExpoFabricViewObjC class]],
         @"ECLCollectionListController needs an Expo Fabric view (the New Architecture).");
     _hostView = (ExpoFabricViewObjC *)hostView;
-
-    _layout = [ECLCollectionListLayout new];
-    _layout.source = self;
-
-    _collectionView = [[ECLCollectionView alloc] initWithFrame:hostView.bounds collectionViewLayout:_layout];
-    _collectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _collectionView.backgroundColor = [UIColor clearColor];
-    _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    _collectionView.delaysContentTouches = NO;
-    // The prerender rect replaces cell prefetching: JavaScript renders items
-    // ahead of time, and native only hosts them.
-    _collectionView.prefetchingEnabled = NO;
-    _collectionView.dataSource = self;
-    _collectionView.delegate = self;
-    [_collectionView registerClass:[ECLCollectionListHostCell class] forCellWithReuseIdentifier:ECLReuseIdentifier];
-    [hostView addSubview:_collectionView];
-
+    ECLInstallClipping([hostView class]);
     _mountedCells = [NSMutableSet new];
-    _resizedCells = [NSMutableSet new];
     _estimatedItemSize = 50;
     _prerenderRatio = 1;
     [self _resetState];
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    for (NSNotificationName name in @[ UITextFieldTextDidBeginEditingNotification, UITextViewTextDidBeginEditingNotification ]) {
+      [center addObserver:self selector:@selector(_textInputDidBeginEditing:) name:name object:nil];
+    }
   }
   return self;
+}
+
+- (void)dealloc
+{
+  [_scrollComponentView.scrollViewDelegateSplitter removeDelegate:self];
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  for (ECLCell *cell in _mountedCells) {
+    cell.controller = nil;
+  }
+}
+
+- (void)_textInputDidBeginEditing:(NSNotification *)notification
+{
+  if ([notification.object isKindOfClass:[UIView class]]) {
+    _focusedView = notification.object;
+  }
 }
 
 - (void)_resetState
 {
   _itemCount = 0;
   _heights.clear();
-  _tops.assign(1, 0);
-  _topsDirtyFrom = NSIntegerMax;
+  _sums.assign(1, 0);
+  _sumsDirtyFrom = NSIntegerMax;
   _measuredSum = 0;
   _measuredCount = 0;
   _appliedEstimate = _estimatedItemSize;
   _cellsByIndex.clear();
+  for (ECLCell *cell in _mountedCells) {
+    cell.controller = nil;
+  }
   [_mountedCells removeAllObjects];
-  [_resizedCells removeAllObjects];
-  _needsReloadData = NO;
-  _needsRemapCells = NO;
-  _needsLayoutUpdate = NO;
   _lastWidth = 0;
+  _anchorCell = nil;
+  _anchorTop = 0;
   _lastSyncRequest = kEmptyRange;
   _lastAsyncRequest = kEmptyRange;
   _scrollTargetIndex = -1;
@@ -341,22 +354,18 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
   _itemCount = itemCount;
   _heights.resize(itemCount, -1);
-  [self _invalidateTopsFromIndex:0];
-  _needsReloadData = YES;
-  // Cells can mount before the list receives the new item count, so their
-  // heights are recorded again in the next layout update.
-  _needsRemapCells = YES;
+  [self _invalidateSumsFromIndex:0];
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
-  [self _setNeedsLayoutUpdate];
+  [self _cellsDidChange];
 }
 
 - (void)setEstimatedItemSize:(CGFloat)estimatedItemSize
 {
   if (estimatedItemSize > 0 && estimatedItemSize != _estimatedItemSize) {
     _estimatedItemSize = estimatedItemSize;
-    [self _invalidateTopsFromIndex:0];
-    [self _setNeedsLayoutUpdate];
+    [self _invalidateSumsFromIndex:0];
+    [self _cellsDidChange];
   }
 }
 
@@ -365,105 +374,77 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _prerenderRatio = std::max<CGFloat>(0, prerenderRatio);
 }
 
-- (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
-{
-  _collectionView.showsVerticalScrollIndicator = showsVerticalScrollIndicator;
-}
-
 #pragma mark - Cells
 
-- (void)mountCell:(ECLCell *)cell
+/*
+ * The host does not add a mounted cell to its subviews. The controller adds it
+ * when it is near the visible rect (see `_updateAttachedCells`).
+ */
+- (void)cellDidMount:(ECLCell *)cell
 {
+  ECLInstallCellFrameObserver([cell class]);
+  cell.controller = self;
   [_mountedCells addObject:cell];
-  [self _mapCell:cell];
+  // Fabric sets the frame before it mounts the cell. A cell that a synchronous
+  // request renders is visible in this frame, so it goes into the host view
+  // now, before the host lays out.
+  CGRect attachRect;
+  CGRect detachRect;
+  [self _getAttachRect:&attachRect detachRect:&detachRect];
+  if (ECLIsInVerticalRange(cell.frame, attachRect)) {
+    [_hostView addSubview:cell];
+  }
   [self _cellsDidChange];
 }
 
-- (void)unmountCell:(ECLCell *)cell
+- (void)cellDidUnmount:(ECLCell *)cell
 {
-  auto it = _cellsByIndex.find(cell.itemIndex);
-  if (it != _cellsByIndex.end() && it->second == cell) {
-    _cellsByIndex.erase(it);
+  if (cell.controller == self) {
+    cell.controller = nil;
   }
   [_mountedCells removeObject:cell];
-  [_resizedCells removeObject:cell];
-  [cell removeFromSuperview];
+  if (cell.superview == _hostView) {
+    [cell removeFromSuperview];
+  }
   [self _cellsDidChange];
 }
 
-- (void)cellDidChangeIndex:(ECLCell *)cell
+- (void)cellDidChange:(ECLCell *)cell
 {
-  // Indices can move in any order within a transaction (for example, when an
-  // item is inserted above the others). Map them again in the layout update.
-  _needsRemapCells = YES;
-  _needsReloadData = YES;
+  // Expo applies props after layout, so cells are read again when the host
+  // lays out, after the transaction.
   [self _cellsDidChange];
 }
 
-- (void)cellDidChangeHeight:(ECLCell *)cell
+- (void)_cellFrameDidChange
 {
-  // Expo applies props after layout, so the index of the cell can still
-  // change in this transaction. The height is recorded in the layout update.
-  [_resizedCells addObject:cell];
-  [self _setNeedsLayoutUpdate];
-}
-
-- (void)_mapCell:(ECLCell *)cell
-{
-  NSInteger index = cell.itemIndex;
-  if (index < 0) {
-    return;
-  }
-  _cellsByIndex[index] = cell;
-  if (index < _itemCount) {
-    [self _setMeasuredHeight:cell.bounds.size.height atIndex:index];
-    [self _hostCellIfVisible:cell];
-  }
-}
-
-- (void)_remapCellsIfNeeded
-{
-  if (!_needsRemapCells) {
-    return;
-  }
-  _needsRemapCells = NO;
-  _cellsByIndex.clear();
-  for (ECLCell *cell in _mountedCells) {
-    [self _mapCell:cell];
-  }
-}
-
-- (void)_recordResizedCells
-{
-  for (ECLCell *cell in _resizedCells) {
-    auto it = _cellsByIndex.find(cell.itemIndex);
-    if (it != _cellsByIndex.end() && it->second == cell) {
-      [self _setMeasuredHeight:cell.bounds.size.height atIndex:cell.itemIndex];
-    }
-  }
-  [_resizedCells removeAllObjects];
-}
-
-- (void)_hostCellIfVisible:(ECLCell *)cell
-{
-  auto hostCell = (ECLCollectionListHostCell *)[_collectionView
-      cellForItemAtIndexPath:[NSIndexPath indexPathForItem:cell.itemIndex inSection:0]];
-  [hostCell hostItemView:cell];
+  [self _cellsDidChange];
 }
 
 - (void)_cellsDidChange
 {
   _lastSyncRequest = kEmptyRange;
   _lastAsyncRequest = kEmptyRange;
-  [self _setNeedsLayoutUpdate];
+  _cellsChanged = YES;
+  // Mounting ends before Core Animation lays out the frame, so the host lays
+  // out in the same frame.
+  [_hostView setNeedsLayout];
 }
 
-- (void)_setNeedsLayoutUpdate
+/*
+ * Maps the mounted cells by index and records their heights.
+ */
+- (void)_readCells
 {
-  _needsLayoutUpdate = YES;
-  // Mounting ends before Core Animation lays out the frame, so the update is
-  // applied in the same frame.
-  [_hostView setNeedsLayout];
+  _cellsByIndex.clear();
+  for (ECLCell *cell in _mountedCells) {
+    NSInteger index = cell.itemIndex;
+    if (index < 0 || index >= _itemCount) {
+      continue;
+    }
+    _cellsByIndex[index] = cell;
+    [self _setMeasuredHeight:cell.frame.size.height atIndex:index];
+  }
 }
 
 #pragma mark - Heights
@@ -486,196 +467,291 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _measuredCount++;
   }
   _heights[index] = height;
-  [self _invalidateTopsFromIndex:index];
+  [self _invalidateSumsFromIndex:index];
 }
 
-- (void)_invalidateTopsFromIndex:(NSInteger)index
+- (void)_invalidateSumsFromIndex:(NSInteger)index
 {
-  _topsDirtyFrom = std::min(_topsDirtyFrom, index);
+  _sumsDirtyFrom = std::min(_sumsDirtyFrom, index);
 }
 
-- (void)_updateTopsIfNeeded
+- (const std::vector<CGFloat> &)_sums
 {
   CGFloat estimate = _measuredCount > 0 ? _measuredSum / _measuredCount : _estimatedItemSize;
   if (std::abs(estimate - _appliedEstimate) > ECLEstimateTolerance) {
     _appliedEstimate = estimate;
-    _topsDirtyFrom = 0;
+    _sumsDirtyFrom = 0;
   }
-  if (_topsDirtyFrom == NSIntegerMax) {
-    return;
+  if ((NSInteger)_sums.size() != _itemCount + 1) {
+    _sumsDirtyFrom = 0;
   }
-  NSInteger from = std::min<NSInteger>(_topsDirtyFrom, std::min<NSInteger>(_itemCount, (NSInteger)_tops.size() - 1));
-  _tops.resize(_itemCount + 1);
-  _tops[0] = 0;
-  for (NSInteger index = from; index < _itemCount; index++) {
-    CGFloat height = _heights[index];
-    _tops[index + 1] = _tops[index] + (height >= 0 ? height : _appliedEstimate);
+  if (_sumsDirtyFrom != NSIntegerMax) {
+    NSInteger from = std::min<NSInteger>(_sumsDirtyFrom, std::min<NSInteger>(_itemCount, (NSInteger)_sums.size() - 1));
+    _sums.resize(_itemCount + 1);
+    _sums[0] = 0;
+    for (NSInteger index = std::max<NSInteger>(0, from); index < _itemCount; index++) {
+      CGFloat height = _heights[index];
+      _sums[index + 1] = _sums[index] + (height >= 0 ? height : _appliedEstimate);
+    }
+    _sumsDirtyFrom = NSIntegerMax;
   }
-  _topsDirtyFrom = NSIntegerMax;
+  return _sums;
+}
+
+#pragma mark - Positions
+
+/*
+ * Positions are in the host view. Rendered items are where Yoga put them.
+ * Items above and below them are where the measured heights and the estimate
+ * put them, starting from the nearest rendered item.
+ */
+
+- (CGFloat)_topOfItemAtIndex:(NSInteger)index
+{
+  const auto &sums = [self _sums];
+  index = std::clamp<NSInteger>(index, 0, _itemCount);
+  if (_cellsByIndex.empty()) {
+    return sums[index];
+  }
+  NSInteger first = _cellsByIndex.begin()->first;
+  NSInteger last = _cellsByIndex.rbegin()->first;
+  if (index < first) {
+    CGFloat top = CGRectGetMinY(_cellsByIndex.begin()->second.frame) - (sums[first] - sums[index]);
+    return index == 0 ? 0 : std::max<CGFloat>(0, top);
+  }
+  if (index > last) {
+    return CGRectGetMaxY(_cellsByIndex.rbegin()->second.frame) + (sums[index] - sums[last + 1]);
+  }
+  auto it = _cellsByIndex.find(index);
+  if (it != _cellsByIndex.end()) {
+    return CGRectGetMinY(it->second.frame);
+  }
+  // A rendered range always has every item. Use the estimate if it does not.
+  return sums[index];
 }
 
 /*
- * Only the layout update applies height changes to `_tops`, because it moves
- * the content offset by the same amount in the same step. Everything else reads
- * the positions as they are, so that content does not move before the update
- * (for example, when hosting a cell asks the layout for positions). The
- * positions are built here only the first time.
+ * Returns the item at `offset`: the first item whose bottom is below it.
  */
-- (void)_ensureTops
+- (NSInteger)_indexOfItemAtOffset:(CGFloat)offset
 {
-  if (_tops.size() <= 1) {
-    [self _updateTopsIfNeeded];
-  }
-}
-
-#pragma mark - ECLCollectionListLayoutSource
-
-- (NSInteger)layoutItemCount
-{
-  return _itemCount;
-}
-
-- (CGFloat)layoutTopOfItemAtIndex:(NSInteger)index
-{
-  [self _ensureTops];
-  return _tops[std::clamp<NSInteger>(index, 0, (NSInteger)_tops.size() - 1)];
-}
-
-- (CGFloat)layoutContentHeight
-{
-  [self _ensureTops];
-  return _tops.back();
-}
-
-- (NSInteger)layoutIndexOfItemAtOffset:(CGFloat)offset
-{
-  [self _ensureTops];
-  NSInteger count = (NSInteger)_tops.size() - 1;
-  if (count <= 0) {
+  if (_itemCount == 0) {
     return 0;
   }
-  // The first item whose bottom is below `offset`.
-  auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offset);
-  return std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, count - 1);
+  const auto &sums = [self _sums];
+  auto search = [&](NSInteger from, NSInteger to, CGFloat sum) {
+    // The last index in [from, to] whose top (in `sums`) is at or above `sum`.
+    auto it = std::upper_bound(sums.begin() + from, sums.begin() + to + 1, sum);
+    return std::clamp<NSInteger>((it - sums.begin()) - 1, from, to);
+  };
+  if (_cellsByIndex.empty()) {
+    return search(0, _itemCount - 1, offset);
+  }
+  NSInteger first = _cellsByIndex.begin()->first;
+  NSInteger last = _cellsByIndex.rbegin()->first;
+  CGFloat renderedTop = CGRectGetMinY(_cellsByIndex.begin()->second.frame);
+  CGFloat renderedBottom = CGRectGetMaxY(_cellsByIndex.rbegin()->second.frame);
+  if (offset < renderedTop) {
+    if (first == 0) {
+      return 0;
+    }
+    return search(0, first - 1, sums[first] - (renderedTop - offset));
+  }
+  if (offset >= renderedBottom) {
+    if (last == _itemCount - 1) {
+      return last;
+    }
+    return search(last + 1, _itemCount - 1, sums[last + 1] + (offset - renderedBottom));
+  }
+  for (const auto &[index, cell] : _cellsByIndex) {
+    if (CGRectGetMaxY(cell.frame) > offset) {
+      return index;
+    }
+  }
+  return last;
 }
 
-- (NSInteger)_indexOfLastItemAboveOffset:(CGFloat)offset
+- (CGFloat)_spaceBelowItemAtIndex:(NSInteger)index
 {
-  NSInteger index = [self layoutIndexOfItemAtOffset:offset];
-  while (index > 0 && _tops[index] >= offset) {
-    index--;
+  const auto &sums = [self _sums];
+  index = std::clamp<NSInteger>(index, -1, _itemCount - 1);
+  return sums[_itemCount] - sums[index + 1];
+}
+
+#pragma mark - Scroll view
+
+- (void)_attachToScrollView
+{
+  RCTScrollViewComponentView *scrollComponentView =
+      [RCTScrollViewComponentView findScrollViewComponentViewForView:_hostView];
+  if (scrollComponentView == _scrollComponentView) {
+    return;
   }
-  return index;
+  [_scrollComponentView.scrollViewDelegateSplitter removeDelegate:self];
+  _scrollComponentView = scrollComponentView;
+  _scrollView = scrollComponentView.scrollView;
+  [scrollComponentView.scrollViewDelegateSplitter addDelegate:self];
+}
+
+- (void)_setContentOffsetY:(CGFloat)y animated:(BOOL)animated
+{
+  UIScrollView *scrollView = _scrollView;
+  _isSettingOffset = YES;
+  [scrollView setContentOffset:CGPointMake(scrollView.contentOffset.x, y) animated:animated];
+  _isSettingOffset = NO;
+}
+
+- (CGFloat)_contentOffsetForItemAtIndex:(NSInteger)index
+{
+  UIScrollView *scrollView = _scrollView;
+  CGFloat top = [_hostView convertPoint:CGPointMake(0, [self _topOfItemAtIndex:index]) toView:scrollView].y;
+  UIEdgeInsets inset = scrollView.adjustedContentInset;
+  CGFloat minOffset = -inset.top;
+  CGFloat maxOffset = std::max(minOffset, scrollView.contentSize.height + inset.bottom - scrollView.bounds.size.height);
+  return std::clamp(top - inset.top, minOffset, maxOffset);
+}
+
+/*
+ * The first visible item becomes the anchor.
+ */
+- (void)_updateAnchor
+{
+  UIScrollView *scrollView = _scrollView;
+  ExpoFabricViewObjC *hostView = _hostView;
+  _anchorCell = nil;
+  if (scrollView == nil || _cellsByIndex.empty()) {
+    return;
+  }
+  CGFloat visibleTop = [scrollView convertPoint:scrollView.bounds.origin toView:hostView].y;
+  for (const auto &[index, cell] : _cellsByIndex) {
+    if (CGRectGetMaxY(cell.frame) > visibleTop) {
+      _anchorCell = cell;
+      _anchorTop = [hostView convertPoint:cell.frame.origin toView:scrollView].y;
+      return;
+    }
+  }
 }
 
 #pragma mark - Host view
 
+- (void)hostDidMoveToWindow
+{
+  if (_hostView.window == nil) {
+    if (_mountedCells.count == 0) {
+      // React Native can recycle the view for another list.
+      [self _resetState];
+    }
+    return;
+  }
+  [self _attachToScrollView];
+  [_hostView setNeedsLayout];
+}
+
 - (void)hostDidLayoutSubviews
 {
-  CGFloat width = _hostView.bounds.size.width;
+  ExpoFabricViewObjC *hostView = _hostView;
+  CGFloat width = hostView.bounds.size.width;
   if (width != _lastWidth) {
     _lastWidth = width;
     // Mounted items measure again at the new width. Other measurements are
     // out of date.
     for (NSInteger index = 0; index < _itemCount; index++) {
-      if (_cellsByIndex.find(index) == _cellsByIndex.end()) {
-        [self _setMeasuredHeight:-1 atIndex:index];
+      [self _setMeasuredHeight:-1 atIndex:index];
+    }
+  }
+  [self _readCells];
+  _cellsChanged = NO;
+
+  UIScrollView *scrollView = _scrollView;
+  if (scrollView != nil) {
+    if (_scrollTargetIndex >= 0) {
+      // The scroll target replaces the anchor.
+      _scrollTargetOffset = [self _contentOffsetForItemAtIndex:_scrollTargetIndex];
+      if (std::fabs(_scrollTargetOffset - scrollView.contentOffset.y) > ECLAnchorTolerance) {
+        [self _setContentOffsetY:_scrollTargetOffset animated:NO];
+      }
+    } else if (_animatedTargetIndex < 0) {
+      // Setting the offset would stop an animation, so the anchor waits for it.
+      ECLCell *anchor = _anchorCell;
+      if (anchor != nil && [_mountedCells containsObject:anchor]) {
+        CGFloat top = [hostView convertPoint:anchor.frame.origin toView:scrollView].y;
+        CGFloat delta = top - _anchorTop;
+        if (std::fabs(delta) > ECLAnchorTolerance) {
+          [self _setContentOffsetY:scrollView.contentOffset.y + delta animated:NO];
+        }
       }
     }
-    _needsLayoutUpdate = YES;
   }
-  [self _applyLayoutUpdateIfNeeded];
+  [self _updateAnchor];
+  [self _updateAttachedCells];
   [self _updateRenderRange];
 }
 
-- (void)hostDidMoveToWindow
+#pragma mark - Attached cells
+
+/*
+ * Gives the rect near the visible rect, in the host view, where mounted cells
+ * go into the host view, and the rect outside of which they go out of it.
+ */
+- (void)_getAttachRect:(CGRect *)attachRect detachRect:(CGRect *)detachRect
 {
-  if (_hostView.window == nil && _mountedCells.count == 0) {
-    // React Native can recycle the view for another list.
-    [self _resetState];
-    [_collectionView reloadData];
-    _collectionView.contentOffset = CGPointZero;
-    return;
+  ExpoFabricViewObjC *hostView = _hostView;
+  UIScrollView *scrollView = _scrollView;
+  CGRect visible;
+  CGFloat height;
+  if (hostView.window != nil && scrollView != nil && scrollView.bounds.size.height > 0) {
+    visible = [scrollView convertRect:scrollView.bounds toView:hostView];
+    height = scrollView.bounds.size.height;
+  } else {
+    // Until the list is in a scroll view, the items at the top are visible.
+    height = hostView.window.bounds.size.height ?: UIScreen.mainScreen.bounds.size.height;
+    visible = CGRectMake(0, 0, hostView.bounds.size.width, height);
   }
-  [self _updateRenderRange];
+  *attachRect = CGRectInset(visible, 0, -height * ECLAttachDistance);
+  *detachRect = CGRectInset(visible, 0, -height * ECLDetachDistance);
 }
 
 /*
- * Applies item height and index changes to the collection view.
- *
- * The first visible item keeps its position on screen: when items above it
- * change height (or the estimate changes), the content offset moves by the same
- * amount, so content does not jump while the list scrolls.
+ * Adds the mounted cells near the visible rect to the host view, and removes
+ * the cells far from it. The order of the subviews is not important, because
+ * items do not overlap.
  */
-- (void)_applyLayoutUpdateIfNeeded
+- (void)_updateAttachedCells
 {
-  if (!_needsLayoutUpdate && !_needsReloadData && !_needsRemapCells && _resizedCells.count == 0) {
+  ExpoFabricViewObjC *hostView = _hostView;
+  if (hostView == nil) {
     return;
   }
-  _needsLayoutUpdate = NO;
-
-  [self _remapCellsIfNeeded];
-  [self _recordResizedCells];
-
-  // Find the anchor in the positions from before this update. `_tops` keeps
-  // them until `_updateTopsIfNeeded` runs.
-  CGFloat offsetY = _collectionView.contentOffset.y;
-  NSInteger oldItemCount = (NSInteger)_tops.size() - 1;
-  NSInteger anchorIndex = -1;
-  CGFloat anchorTop = 0;
-  if (offsetY > 0 && oldItemCount > 0 && _itemCount > 0) {
-    auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offsetY);
-    anchorIndex = std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, oldItemCount - 1);
-    anchorTop = _tops[anchorIndex];
-    if (anchorIndex >= _itemCount) {
-      anchorIndex = -1;
+  CGRect attachRect;
+  CGRect detachRect;
+  [self _getAttachRect:&attachRect detachRect:&detachRect];
+  UIView *focusedView = _focusedView;
+  for (ECLCell *cell in _mountedCells) {
+    CGRect frame = cell.frame;
+    if (cell.superview != hostView) {
+      if (ECLIsInVerticalRange(frame, attachRect)) {
+        [hostView addSubview:cell];
+      }
+    } else if (!ECLIsInVerticalRange(frame, detachRect)) {
+      // A text input that has focus loses it when it goes out of the window.
+      if (focusedView == nil || !focusedView.isFirstResponder || ![focusedView isDescendantOfView:cell]) {
+        [cell removeFromSuperview];
+      }
     }
   }
-
-  [self _updateTopsIfNeeded];
-  CGFloat delta = anchorIndex >= 0 ? _tops[anchorIndex] - anchorTop : 0;
-  if (_scrollTargetIndex >= 0) {
-    // The scroll target replaces the anchor.
-    delta = 0;
-  }
-
-  if (_needsReloadData) {
-    _needsReloadData = NO;
-    [_collectionView reloadData];
-    if (delta != 0) {
-      _collectionView.contentOffset = CGPointMake(_collectionView.contentOffset.x, offsetY + delta);
-    }
-  } else {
-    UICollectionViewLayoutInvalidationContext *context = [UICollectionViewLayoutInvalidationContext new];
-    context.contentOffsetAdjustment = CGPointMake(0, delta);
-    [_layout invalidateLayoutWithContext:context];
-  }
-
-  if (_scrollTargetIndex >= 0) {
-    _collectionView.contentOffset = CGPointMake(0, [self _contentOffsetForItemAtIndex:_scrollTargetIndex]);
-  }
-}
-
-- (CGFloat)_contentOffsetForItemAtIndex:(NSInteger)index
-{
-  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - _collectionView.bounds.size.height);
-  return std::min([self layoutTopOfItemAtIndex:index], maxOffset);
 }
 
 #pragma mark - Render range
 
 - (IndexRange)_rangeOfItemsFromOffset:(CGFloat)top toOffset:(CGFloat)bottom
 {
-  CGFloat contentHeight = [self layoutContentHeight];
-  top = std::clamp<CGFloat>(top, 0, contentHeight);
-  bottom = std::clamp<CGFloat>(bottom, top, contentHeight);
-  if (_itemCount == 0) {
+  if (_itemCount == 0 || bottom < top) {
     return kEmptyRange;
   }
-  return {[self layoutIndexOfItemAtOffset:top], [self _indexOfLastItemAboveOffset:bottom]};
+  return {[self _indexOfItemAtOffset:top], [self _indexOfItemAtOffset:bottom]};
 }
 
-- (IndexRange)_mountedRange
+- (IndexRange)_renderedRange
 {
   if (_cellsByIndex.empty()) {
     return kEmptyRange;
@@ -683,90 +759,127 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   return {_cellsByIndex.begin()->first, _cellsByIndex.rbegin()->first};
 }
 
-- (BOOL)_isRangeMounted:(IndexRange)range
+/*
+ * Sends a range request. A synchronous request also gives the range that
+ * rendered items can stay in (`keep`): JavaScript keeps the rendered items
+ * next to the request, but not outside it.
+ */
+- (void)_dispatchRange:(IndexRange)range sync:(BOOL)sync keep:(IndexRange)keep
 {
-  for (NSInteger index = range.first; index <= range.last; index++) {
-    if (_cellsByIndex.find(index) == _cellsByIndex.end()) {
-      return NO;
-    }
+  ExpoFabricViewObjC *hostView = _hostView;
+  double top = [self _topOfItemAtIndex:range.first];
+  double bottom = [self _spaceBelowItemAtIndex:range.last];
+  if (sync) {
+    [hostView ecl_dispatchSyncRenderRangeChangeWithFirst:(int)range.first
+                                                    last:(int)range.last
+                                                     top:top
+                                                  bottom:bottom
+                                               keepFirst:(int)keep.first
+                                                keepLast:(int)keep.last
+                                                 keepTop:[self _topOfItemAtIndex:keep.first]
+                                              keepBottom:[self _spaceBelowItemAtIndex:keep.last]];
+  } else {
+    [hostView dispatchEvent:@"onRenderRangeChange"
+                    payload:@{
+                      @"first" : @(range.first),
+                      @"last" : @(range.last),
+                      @"top" : @(top),
+                      @"bottom" : @(bottom),
+                      @"sync" : @NO
+                    }];
   }
-  return YES;
 }
 
 /*
  * Requests the items that the visible and prerender rects need.
  *
- * - If an item in the visible rect is not mounted, the request is synchronous:
- *   JavaScript renders the visible items on the main thread before this frame
- *   commits.
- * - Otherwise, if less than half of the prerender distance is mounted, or far
- *   more than the prerender rect is mounted, the request is asynchronous: it
+ * - If rendered items do not cover the visible rect, the request is
+ *   synchronous: JavaScript renders the visible items on the main thread
+ *   before this frame commits.
+ * - Otherwise, if less than half of the prerender distance is rendered, or far
+ *   more than the prerender rect is rendered, the request is asynchronous: it
  *   asks for the whole prerender rect, which also unmounts items outside it.
  */
 - (void)_updateRenderRange
 {
   ExpoFabricViewObjC *hostView = _hostView;
-  if (_itemCount == 0 || hostView.window == nil || ![hostView ecl_hasEventEmitter]) {
+  UIScrollView *scrollView = _scrollView;
+  if (_itemCount == 0 || hostView.window == nil || scrollView == nil || ![hostView ecl_hasEventEmitter]) {
     return;
   }
-  CGRect bounds = _collectionView.bounds;
-  CGFloat height = bounds.size.height;
-  if (height <= 0 || bounds.size.width <= 0) {
+  CGFloat height = scrollView.bounds.size.height;
+  if (height <= 0 || hostView.bounds.size.width <= 0) {
     return;
   }
 
-  CGFloat top = bounds.origin.y;
-  CGFloat bottom = top + height;
-  IndexRange visible = [self _rangeOfItemsFromOffset:top toOffset:bottom];
-
-  if (![self _isRangeMounted:visible]) {
-    // Include one more item on each side, so that a small scroll in the next
-    // frame does not need another synchronous request.
-    IndexRange request = {std::max<NSInteger>(0, visible.first - 1), std::min(_itemCount - 1, visible.last + 1)};
-    if (!(request == _lastSyncRequest)) {
-      _lastSyncRequest = request;
-      [hostView ecl_dispatchSyncRenderRangeChangeWithFirst:(int)request.first last:(int)request.last];
-    }
+  // The visible rect in the host view.
+  CGRect visible = [scrollView convertRect:scrollView.bounds toView:hostView];
+  CGFloat top = std::max<CGFloat>(0, CGRectGetMinY(visible));
+  CGFloat bottom = std::min(CGRectGetMaxY(visible), hostView.bounds.size.height);
+  if (bottom <= top) {
+    // The list is not visible.
     return;
+  }
+
+  IndexRange rendered = [self _renderedRange];
+  BOOL covered = !rendered.isEmpty();
+  if (covered && rendered.first > 0) {
+    covered = CGRectGetMinY(_cellsByIndex.begin()->second.frame) <= top + 0.5;
+  }
+  if (covered && rendered.last < _itemCount - 1) {
+    covered = CGRectGetMaxY(_cellsByIndex.rbegin()->second.frame) >= bottom - 0.5;
   }
 
   CGFloat prerenderDistance = height * _prerenderRatio;
   IndexRange prerender = [self _rangeOfItemsFromOffset:top - prerenderDistance toOffset:bottom + prerenderDistance];
+
+  if (!covered) {
+    IndexRange visibleRange = [self _rangeOfItemsFromOffset:top toOffset:bottom];
+    // Include one more item on each side, so that a small scroll in the next
+    // frame does not need another synchronous request.
+    IndexRange request = {
+        std::max<NSInteger>(0, visibleRange.first - 1), std::min(_itemCount - 1, visibleRange.last + 1)};
+    if (!(request == _lastSyncRequest)) {
+      _lastSyncRequest = request;
+      // Rendered items outside the prerender rect unmount in the same update,
+      // so that synchronous updates do not make the rendered range larger and
+      // slower to render.
+      IndexRange keep = {std::min(request.first, prerender.first), std::max(request.last, prerender.last)};
+      [self _dispatchRange:request sync:YES keep:keep];
+    }
+    return;
+  }
+
   IndexRange minimum = [self _rangeOfItemsFromOffset:top - prerenderDistance / 2
                                             toOffset:bottom + prerenderDistance / 2];
-  IndexRange mounted = [self _mountedRange];
 
-  BOOL needsMore = !mounted.contains(minimum);
-  BOOL needsTrim = mounted.size() > 2 * prerender.size() + 4;
+  BOOL needsMore = !rendered.contains(minimum);
+  BOOL needsTrim = rendered.size() > 2 * prerender.size() + 4;
   if ((needsMore || needsTrim) && !(prerender == _lastAsyncRequest)) {
     _lastAsyncRequest = prerender;
-    [hostView dispatchEvent:@"onRenderRangeChange"
-                    payload:@{@"first" : @(prerender.first), @"last" : @(prerender.last), @"sync" : @NO}];
+    [self _dispatchRange:prerender sync:NO keep:prerender];
   }
-}
-
-#pragma mark - UICollectionViewDataSource
-
-- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section
-{
-  return _itemCount;
-}
-
-- (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
-                  cellForItemAtIndexPath:(NSIndexPath *)indexPath
-{
-  auto hostCell = (ECLCollectionListHostCell *)[collectionView dequeueReusableCellWithReuseIdentifier:ECLReuseIdentifier
-                                                                                         forIndexPath:indexPath];
-  auto it = _cellsByIndex.find(indexPath.item);
-  [hostCell hostItemView:it != _cellsByIndex.end() ? it->second : nil];
-  return hostCell;
 }
 
 #pragma mark - UIScrollViewDelegate
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
 {
-  [self _updateRenderRange];
+  if (scrollView != _scrollView) {
+    return;
+  }
+  if (_scrollTargetIndex >= 0 && !_isSettingOffset &&
+      std::fabs(scrollView.contentOffset.y - _scrollTargetOffset) > 1) {
+    // Something else scrolled the list (for example, a tap on the status bar).
+    _scrollTargetIndex = -1;
+  }
+  // The frames of the cells are current, so the cells that become visible go
+  // into the host view in this frame, also when the host must lay out.
+  [self _updateAttachedCells];
+  if (!_cellsChanged) {
+    [self _updateAnchor];
+    [self _updateRenderRange];
+  }
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
@@ -775,16 +888,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _animatedTargetIndex = -1;
 }
 
-- (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView
-{
-  _scrollTargetIndex = -1;
-  _animatedTargetIndex = -1;
-  return YES;
-}
-
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView
 {
-  if (_animatedTargetIndex < 0) {
+  if (scrollView != _scrollView || _animatedTargetIndex < 0) {
     return;
   }
   // Item heights that were measured during the animation moved the target.
@@ -792,9 +898,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // without animation does.
   _scrollTargetIndex = _animatedTargetIndex;
   _animatedTargetIndex = -1;
-  CGFloat offset = [self _contentOffsetForItemAtIndex:_scrollTargetIndex];
-  if (std::fabs(offset - scrollView.contentOffset.y) > 0.5) {
-    scrollView.contentOffset = CGPointMake(0, offset);
+  _scrollTargetOffset = [self _contentOffsetForItemAtIndex:_scrollTargetIndex];
+  if (std::fabs(_scrollTargetOffset - scrollView.contentOffset.y) > ECLAnchorTolerance) {
+    [self _setContentOffsetY:_scrollTargetOffset animated:NO];
   }
 }
 
@@ -806,10 +912,20 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     return;
   }
   index = std::clamp<NSInteger>(index, 0, _itemCount - 1);
-  if (!animated) {
+  UIScrollView *scrollView = _scrollView;
+  if (scrollView == nil || scrollView.bounds.size.height <= 0) {
+    // The next layout scrolls to the target, when the list is in a scroll view.
     _scrollTargetIndex = index;
     _animatedTargetIndex = -1;
-    [_collectionView setContentOffset:CGPointMake(0, [self _contentOffsetForItemAtIndex:index]) animated:NO];
+    [_hostView setNeedsLayout];
+    return;
+  }
+  CGFloat target = [self _contentOffsetForItemAtIndex:index];
+  if (!animated) {
+    _scrollTargetIndex = index;
+    _scrollTargetOffset = target;
+    _animatedTargetIndex = -1;
+    [self _setContentOffsetY:target animated:NO];
     return;
   }
 
@@ -818,12 +934,12 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // when the animation ends (see `scrollViewDidEndScrollingAnimation:`).
   _scrollTargetIndex = -1;
   _animatedTargetIndex = index;
-  CGFloat target = [self _contentOffsetForItemAtIndex:index];
-  CGFloat offset = _collectionView.contentOffset.y;
-  CGFloat height = _collectionView.bounds.size.height;
+  CGFloat offset = scrollView.contentOffset.y;
+  CGFloat height = scrollView.bounds.size.height;
   if (std::fabs(target - offset) <= 0.5) {
     // There is no animation, so the animation does not end.
     _scrollTargetIndex = index;
+    _scrollTargetOffset = target;
     _animatedTargetIndex = -1;
     return;
   }
@@ -831,9 +947,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // animation to one screen from the target, and animate only that screen.
   if (height > 0 && std::fabs(target - offset) > 2 * height) {
     CGFloat start = target > offset ? target - height : target + height;
-    [_collectionView setContentOffset:CGPointMake(0, std::max<CGFloat>(0, start)) animated:NO];
+    [self _setContentOffsetY:start animated:NO];
   }
-  [_collectionView setContentOffset:CGPointMake(0, target) animated:YES];
+  [self _setContentOffsetY:target animated:YES];
 }
 
 @end

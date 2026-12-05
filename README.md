@@ -1,8 +1,9 @@
 # expo-collection-list
 
-A vertical list for Expo and React Native, backed by `UICollectionView` on iOS and `RecyclerView` on Android. Items that scroll into view render in the same frame, so the list does not show blank items, even when you scroll very fast.
+A vertical list for Expo and React Native that renders in a React Native `ScrollView`. A small native view in the scroll view watches the scroll position and asks React for the items that it needs. On iOS, items that scroll into view render in the same frame, so the list does not show blank items, even when you scroll very fast.
 
 - Items can be any React Native views, with any height. You do not give item heights.
+- The scroll view is a normal React Native `ScrollView`, and Yoga lays out the items. So `measure`, touches and libraries that work with a `ScrollView` (for example, `KeyboardAwareScrollView` from `react-native-keyboard-controller`) see the real positions of the items.
 - iOS and Android. On web, `CollectionList` renders a `FlatList` with the same props.
 
 ## Requirements
@@ -66,25 +67,28 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `estimatedItemSize` | `number` | `50` | Height for items that are not measured yet. After some items render, the list uses their mean height. |
 | `initialNumToRender` | `number` | `10` | Items to render before the list asks for items. |
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
-| `showsVerticalScrollIndicator` | `boolean` | `true` | |
-| `style` | `StyleProp<ViewStyle>` | | Give the list a size, for example `{ flex: 1 }`. |
-| `testID` | `string` | | |
+| `renderScrollComponent` | `(props: ScrollViewProps) => ReactElement` | a `ScrollView` | Renders the scroll view. The element must render a React Native `ScrollView`, for example `(props) => <KeyboardAwareScrollView {...props} />`. The list adds its ref and its children. |
+| `ScrollView` props | | | Other props go to the scroll view, for example `style`, `contentContainerStyle`, `onScroll` and `showsVerticalScrollIndicator`. `horizontal` is not supported. |
 
 ### Methods
 
 | Method | Description |
 | --- | --- |
-| `scrollToIndex({ index, animated? })` | Scrolls so that the item at `index` is at the top. `animated` defaults to `true`. Without animation, the list moves to the item again after the item's real height is known. |
+| `scrollToIndex({ index, animated? })` | Scrolls so that the item at `index` is at the top. `animated` defaults to `true`. The list moves to the item again after the item's real height is known. |
+| `scrollToEnd({ animated? })` | Scrolls to the last item. |
+| `scrollToOffset({ offset, animated? })` | Scrolls the scroll view to a content offset. |
+| `getScrollRef()` | Returns the ref of the scroll view. |
 
 ## How it works
 
-1. **Native side scrolls.** A `UICollectionView` (iOS) or a `RecyclerView` (Android) controls scrolling, cell reuse and item positions. It uses the measured height of each rendered item and an estimate for the other items.
-2. **JavaScript side renders some items.** React renders only the index range that native asks for. Each item renders inside a native cell view. Native moves that view into the `UICollectionViewCell` or `RecyclerView` item for its index.
+1. **The scroll view scrolls.** The list renders a React Native `ScrollView`. Its content is one native list view, and the children of the list view are the rendered items. Yoga lays out the items one below the other.
+2. **Space for the other items.** The list view has padding above and below the rendered items. The padding is the measured height of the items that are not rendered, with the mean height as the estimate for items that were never rendered. Native gives JavaScript the padding with each range of items.
 3. **Native asks for items in two ways:**
-   - **Sync:** an item on screen is not rendered yet. Native sends a synchronous event (`EventEmitter::experimental_flushSync`, with a discrete event priority). React renders and mounts the item on the main thread before the frame shows. This is why the list does not show blank items.
-     On Android, React Native renders a synchronous event in a later frame (see [Limitations](#limitations)).
+   - **Sync:** the rendered items do not cover the screen. Native sends a synchronous event (`EventEmitter::experimental_flushSync`, with a discrete event priority). On iOS, React renders and mounts the items on the main thread before the frame shows. On Android, React Native renders a synchronous event in a later frame (see [Limitations](#limitations)).
    - **Async:** items above and below the screen render in a React transition. This work does not block scrolling, so most items are ready before they come into view.
-4. **No jumps.** When the real height of an item replaces its estimate, the list moves the scroll position by the same amount. The items on screen stay in place.
+   - Rendered items far from the screen unmount, as in `FlatList`.
+4. **No jumps.** When an item above the screen changes height (for example, when its real height replaces the estimate), native moves the scroll position by the same amount in the same frame. The items on screen stay in place.
+5. **iOS: items go into the window only near the screen.** A view that goes into or out of a window takes much time (for example, each `UISwitch`). So, as in a `UICollectionView`, a rendered item goes into the list view only when it is less than half a screen from the screen, and goes out of it when it is more than one screen away. The list view also does not send the scroll view's clipping pass (for `removeClippedSubviews`) to its items, because that pass visits every view in every item.
 
 ## Example app
 
@@ -111,44 +115,51 @@ The app opens a list of the examples. A link such as `expo.modules.collectionlis
 
 ## Performance
 
-Each list was compared with a plain native list that shows the same feed: a plain UIKit `UICollectionView` on iOS, and a plain `RecyclerView` with Android views on Android. An in-app driver scrolled each list with 10 flings in 16 seconds, with no finger. In each fling, the speed starts at the peak and falls to 5% of it in 1.6 seconds. The feed is the Feed example in the [example app](#example-app): each item has an avatar, text of different lengths, media in 40% of items, and a footer. For the test, the media was a colored box in place of a network image, so that image loading did not change the results. All builds were Release builds.
+An in-app driver scrolled each example with 10 flings in 16 seconds, with no finger. In each fling, the speed starts at the peak and falls to 5% of it in 1.6 seconds. The table compares this list with the earlier version of this package, which used a `UICollectionView` on iOS. All builds were Release builds of the [example app](#example-app), with network images.
 
-| Platform | Peak scroll speed | List | Dropped frames | Blank frames | Peak memory |
-| --- | --- | --- | --- | --- | --- |
-| iOS | 30,000 pt/s | Plain UIKit | 0 | 0 | 24 MB |
-| iOS | 30,000 pt/s | CollectionList | 0 | 0 | 57 MB |
-| iOS | 60,000 pt/s | Plain UIKit | 0 | 0 | 25 MB |
-| iOS | 60,000 pt/s | CollectionList | 10 to 19 | 0 | 70 MB |
-| Android | 30,000 dp/s | Plain RecyclerView | 0 | 0 | 113 MB |
-| Android | 30,000 dp/s | CollectionList | 0 | 14 to 21 | 211 to 217 MB |
-| Android | 60,000 dp/s | Plain RecyclerView | 0 | 0 | 120 to 121 MB |
-| Android | 60,000 dp/s | CollectionList | 2 to 3 | 92 to 96 | 272 to 281 MB |
+iOS, dropped frames (blank frames were 0 in all runs, except one run with 4 frames that had a 4 pt gap):
 
-- **Devices:** iOS: iPhone 15 Pro Max at 120 Hz (about 1,920 frames in a run). Android: Pixel 9a at 60 Hz (about 960 frames in a run), because the display setting of the phone limits it to 60 Hz.
+| Example | 8,000 pt/s | 30,000 pt/s | 60,000 pt/s | `UICollectionView` version (8,000 / 30,000 / 60,000) |
+| --- | --- | --- | --- | --- |
+| Chat | 7 | 30 | 51 | 13 / 16 / 56 |
+| Feed | 23 | 36 | 50 (4 blank) | 10 / 11 / 27 |
+| Photos | 17 | 17 | 11 | 10 / 9 / 7 |
+| Contacts | 32 | 47 | 98 | 18 / 45 / 74 |
+| Store | 36 | 28 | 30 | 12 / 24 / 33 |
+| Form | 100 | 39 | 53 | not measured |
+
+Android, dropped frames and blank frames:
+
+| Example | 8,000 dp/s | 30,000 dp/s | 60,000 dp/s |
+| --- | --- | --- | --- |
+| Chat | 0, 0 blank | 13, 20 blank | 44, 47 blank |
+| Feed | 0, 0 blank | 4, 3 blank | 9, 26 blank |
+| Photos | 0, 0 blank | 1, 5 blank | 5, 17 blank |
+| Contacts | 4, 0 blank | 114, 34 blank | 226, 82 blank |
+| Store | 2, 0 blank | 60, 15 blank | 174, 80 blank |
+| Form | 0, 0 blank | 12, 8 blank | 10, 13 blank |
+
+For comparison, the `RecyclerView` version of this package had these results for the Feed example, with colored boxes in place of images: 0 dropped and 0 blank at 8,000 dp/s, 0 dropped and 14 to 21 blank at 30,000 dp/s, and 2 to 3 dropped and 92 to 96 blank at 60,000 dp/s. The other Android examples were not measured with the `RecyclerView` version.
+
+- **Devices:** iOS: iPhone 15 Pro Max at 120 Hz (about 1,900 frames in a run). Android: Pixel 9a at 60 Hz (about 960 frames in a run), because the display setting of the phone limits it to 60 Hz.
 - **Dropped frames:** vsyncs that the main thread missed while the list scrolled.
-- **Blank frames:** frames in which an item on screen had no rendered content.
-- **Peak memory:** iOS: peak `phys_footprint`. Android: peak PSS. The two metrics are not the same, so compare a list only with the plain list on the same platform.
-- **Scroll speed:** these speeds are higher than a finger fling. The fastest fling on the Pixel 9a is about 8,000 dp/s. At 8,000 dp/s, CollectionList on Android had 0 dropped frames and 0 blank frames.
-- **Versions:** the Android numbers are for this module, measured with the Feed example on React Native 0.88. The iOS numbers are for the same design in a React Native core branch, measured with the same feed in RNTester, not for this Expo module. That version also has a text layout cache in React Native's `RCTTextLayoutManager`, which this package does not include.
+- **Blank frames:** frames in which a part of the screen had no rendered item.
+- **Scroll speed:** 30,000 and 60,000 are higher than a finger fling. The fastest fling on the Pixel 9a is about 8,000 dp/s. At 60,000 dp/s on Android, the list moves more than one screen in each frame.
+- **Peak memory on iOS** (`phys_footprint`): 48 to 136 MB, depending on the example and the speed.
+- **Feed on iOS:** most of the long frames decode JPEG images in the Core Animation commit. React Native's `Image` does this decode, not the list.
 
 Measure your own items on a real device.
 
 ## Limitations
 
 - **iOS and Android only.** Web renders a `FlatList`.
-- **iOS on React Native 0.88:** when a new item changes the layout, the list can ask for more items during layout. React Native 0.88 renders that request one frame late, so very fast flings can show blank items. React Native 0.89 fixes this.
-- **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
+- **iOS on React Native 0.88:** a synchronous request during layout renders one frame late, so very fast flings can show blank items. React Native 0.89 fixes this.
+- **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. The list asks for half a screen more in the direction of the scroll to make this less frequent. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
 - **Items outside the rendered range unmount**, as in `FlatList`. State inside an item is lost when the item scrolls far away. Keep that state outside the item.
-- **Measured positions of items are wrong.** React Native measures views from its own copy of the layout, in which every item is at the top of the list. Native code moves the items, and React Native does not know their real positions. So:
-  - `measure` and `measureInWindow` on a view in an item return a position near the top of the list, not the position on screen.
-  - `Pressable` and `TextInput` use these positions to decide if a touch is still on the view. A tap that moves a few points on an item that is not at the top of the list can be ignored. A tap that does not move works.
-  - A drag that starts on a `TextInput` while the keyboard is open can focus that `TextInput` when the drag ends.
-- **`TextInput` in items (tested on iOS only):**
-  - Typing works, and a multiline field that grows moves the items below it.
-  - Text that you keep outside the item stays after the item scrolls far away and comes back.
-  - The list does not move for the keyboard, so the keyboard can cover a focused field. Your app must make space for the keyboard.
-  - When a focused field scrolls far away, its item unmounts and the keyboard closes. The field does not get `onBlur`.
-- **Not tested yet:** horizontal lists, sections, sticky headers, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
+- **iOS: rendered items far from the screen are not in the window.** VoiceOver does not find them, and a `TextInput` in them cannot get focus until they come near the screen. A focused `TextInput` stays in the window until its item unmounts.
+- **iOS: `removeClippedSubviews` in an item** clips only when the item lays out, not when the list scrolls.
+- **Space for items that were never rendered is an estimate.** The scroll indicator and the content size change when real heights replace the estimate.
+- **Not tested yet:** `measure` and `Pressable` positions in items on a device, `react-native-keyboard-controller`, horizontal lists, sections, sticky headers, nested scroll views and inverted lists.
 
 ## License
 

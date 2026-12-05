@@ -2,6 +2,7 @@
   "expo": {
     "name": "CollectionList Example",
     "slug": "expo-collection-list-example",
+    "scheme": "expo.modules.collectionlist.example",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",

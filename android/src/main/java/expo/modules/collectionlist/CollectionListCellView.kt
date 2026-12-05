@@ -21,7 +21,7 @@ class CollectionListCellView(context: Context, appContext: AppContext) : ExpoVie
       return
     }
     itemIndex = index
-    list?.cellDidChangeIndex(this)
+    list?.cellDidChange()
   }
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -29,17 +29,10 @@ class CollectionListCellView(context: Context, appContext: AppContext) : ExpoVie
   }
 
   override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-    // Fabric lays out the children.
-  }
-
-  override fun requestLayout() {
-    // Fabric lays out this view. The request must not reach the list item.
-  }
-
-  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-    super.onSizeChanged(w, h, oldw, oldh)
-    if (h != oldh) {
-      list?.cellDidChangeHeight(this)
+    // Fabric lays out the children. The list must know when an item moves or changes height, to
+    // keep the visible item in place.
+    if (changed) {
+      list?.cellDidChange()
     }
   }
 }

@@ -2,7 +2,8 @@
 
 import ExpoModulesCore
 
-/// The native view of `<CollectionList>`. `ECLCollectionListController` does the work.
+/// The native view of `<CollectionList>`. It is in the content of a React Native `ScrollView`,
+/// and its children are the rendered items. `ECLCollectionListController` does the work.
 class CollectionListView: ExpoView {
   let onRenderRangeChange = EventDispatcher()
   private(set) lazy var controller = ECLCollectionListController(hostView: self)
@@ -12,22 +13,21 @@ class CollectionListView: ExpoView {
     _ = controller
   }
 
+  // The controller adds an item to the subviews only when it is near the visible rect.
   override func mountChildComponentView(_ childComponentView: UIView, index: Int) {
     guard let cell = childComponentView as? CollectionListCellView else {
-      assertionFailure("Children of <CollectionList> must be <CollectionListCell>.")
+      super.mountChildComponentView(childComponentView, index: index)
       return
     }
-    cell.controller = controller
-    controller.mountCell(cell)
+    controller.cellDidMount(cell)
   }
 
   override func unmountChildComponentView(_ childComponentView: UIView, index: Int) {
     guard let cell = childComponentView as? CollectionListCellView else {
-      childComponentView.removeFromSuperview()
+      super.unmountChildComponentView(childComponentView, index: index)
       return
     }
-    cell.controller = nil
-    controller.unmountCell(cell)
+    controller.cellDidUnmount(cell)
   }
 
   override func layoutSubviews() {
@@ -44,6 +44,7 @@ class CollectionListView: ExpoView {
 /// The native view of one rendered item.
 class CollectionListCellView: ExpoView, ECLCollectionListCell {
   private(set) var itemIndex: Int = -1
+  // The controller sets it, and finds changes of the frame.
   weak var controller: ECLCollectionListController?
 
   func setItemIndex(_ index: Int) {
@@ -51,23 +52,6 @@ class CollectionListCellView: ExpoView, ECLCollectionListCell {
       return
     }
     itemIndex = index
-    controller?.cellDidChangeIndex(self)
-  }
-
-  // Fabric sets `center` and `bounds` to lay out the view.
-  override var bounds: CGRect {
-    didSet {
-      if bounds.size.height != oldValue.size.height {
-        controller?.cellDidChangeHeight(self)
-      }
-    }
-  }
-
-  override var frame: CGRect {
-    didSet {
-      if frame.size.height != oldValue.size.height {
-        controller?.cellDidChangeHeight(self)
-      }
-    }
+    controller?.cellDidChange(self)
   }
 }

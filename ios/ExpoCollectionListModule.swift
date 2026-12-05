@@ -21,10 +21,6 @@ public class ExpoCollectionListModule: Module {
         view.controller.setPrerenderRatio(CGFloat(ratio ?? 1))
       }
 
-      Prop("showsVerticalScrollIndicator") { (view: CollectionListView, shows: Bool?) in
-        view.controller.setShowsVerticalScrollIndicator(shows ?? true)
-      }
-
       AsyncFunction("scrollToIndex") { (view: CollectionListView, index: Int, animated: Bool) in
         view.controller.scrollToIndex(index, animated: animated)
       }

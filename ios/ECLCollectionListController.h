@@ -4,6 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class ECLCollectionListController;
+
 /*
  * A native view that holds one rendered item: the `<CollectionListCell>`
  * component view.
@@ -11,42 +13,48 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol ECLCollectionListCell <NSObject>
 // Index of the item that the cell renders, or -1.
 @property (nonatomic, readonly) NSInteger itemIndex;
+// The controller of the list that the cell is mounted in. The controller sets it.
+@property (nonatomic, weak, nullable) ECLCollectionListController *controller;
 @end
 
 /*
- * Scrolls a list with a `UICollectionView`, and asks JavaScript for the items
- * that it needs.
+ * Watches the React Native `ScrollView` that the list is in, and asks
+ * JavaScript for the items that it needs.
  *
- * The list does not add the item views as subviews; it hosts each one in the
- * `UICollectionViewCell` for its index. Item positions come from the measured
- * height of each rendered item and an estimate for the others.
+ * The host view is a child of the scroll view's content. Its children are the
+ * rendered items, and Yoga lays them out one below the other, with padding
+ * above and below for the items that are not rendered. The controller does
+ * not move views. It keeps the measured height of each item, gives JavaScript
+ * the padding for each range, and changes the scroll position when items
+ * above the visible rect change height.
  *
- * When an item in the visible rect is not rendered, the list asks JavaScript
- * to render it with a synchronous event: React renders and mounts it on the
- * main thread before Core Animation commits the frame. Items in the prerender
- * rect are requested with an asynchronous event.
+ * Mounted items are in the host view only when they are near the visible
+ * rect, as in a `UICollectionView`. A view that goes into or out of a window
+ * takes much time (for example, each `UIControl`), so items that are rendered
+ * ahead do not go into the window until the list scrolls near them.
+ *
+ * When the visible rect is not covered by rendered items, the controller asks
+ * JavaScript to render them with a synchronous event: React renders and mounts
+ * them on the main thread before Core Animation commits the frame. Items in the
+ * prerender rect are requested with an asynchronous event.
  */
 @interface ECLCollectionListController : NSObject
 
 /*
- * `hostView` must be the Expo Fabric view of the list. The controller adds the
- * collection view to it and dispatches `onRenderRangeChange` through it.
+ * `hostView` must be the Expo Fabric view of the list. The controller
+ * dispatches `onRenderRangeChange` through it.
  */
 - (instancetype)initWithHostView:(UIView *)hostView NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
-@property (nonatomic, readonly) UICollectionView *collectionView;
-
 - (void)setItemCount:(NSInteger)itemCount NS_SWIFT_NAME(setItemCount(_:));
 - (void)setEstimatedItemSize:(CGFloat)estimatedItemSize NS_SWIFT_NAME(setEstimatedItemSize(_:));
 - (void)setPrerenderRatio:(CGFloat)prerenderRatio NS_SWIFT_NAME(setPrerenderRatio(_:));
-- (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
-    NS_SWIFT_NAME(setShowsVerticalScrollIndicator(_:));
 
-- (void)mountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(mountCell(_:));
-- (void)unmountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(unmountCell(_:));
-- (void)cellDidChangeIndex:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(cellDidChangeIndex(_:));
-- (void)cellDidChangeHeight:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(cellDidChangeHeight(_:));
+- (void)cellDidMount:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(cellDidMount(_:));
+- (void)cellDidUnmount:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(cellDidUnmount(_:));
+// The cell's index changed. Frame changes are found without a call.
+- (void)cellDidChange:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(cellDidChange(_:));
 
 - (void)hostDidLayoutSubviews;
 - (void)hostDidMoveToWindow;

@@ -2,6 +2,7 @@
 
 package expo.modules.collectionlist
 
+import android.view.View
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -25,31 +26,30 @@ class ExpoCollectionListModule : Module() {
         view.setPrerenderRatio((ratio ?: 1.0).toFloat())
       }
 
-      Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->
-        view.setShowsVerticalScrollIndicator(shows ?: true)
-      }
-
       AsyncFunction("scrollToIndex") { view: CollectionListView, index: Int, animated: Boolean ->
         view.scrollToIndex(index, animated)
       }.runOnQueue(Queues.MAIN)
 
-      // The list hosts each item view in the RecyclerView item for its index, not as a direct
-      // child, so it keeps the React children itself.
+      // The children are the rendered items. The list must know when they mount and unmount.
       GroupView<CollectionListView> {
-        AddChildView { parent, child: CollectionListCellView, index ->
-          parent.addCell(child, index)
+        AddChildView { parent, child: View, index ->
+          parent.addView(child, index)
+          (child as? CollectionListCellView)?.let { parent.cellDidMount(it) }
         }
         GetChildCount { parent ->
-          parent.cellCount
+          parent.childCount
         }
         GetChildViewAt { parent, index ->
-          parent.cellAt(index)
+          parent.getChildAt(index)
         }
-        RemoveChildView { parent, child: CollectionListCellView ->
-          parent.removeCell(child)
+        RemoveChildView { parent, child: View ->
+          (child as? CollectionListCellView)?.let { parent.cellDidUnmount(it) }
+          parent.removeView(child)
         }
         RemoveChildViewAt { parent, index ->
-          parent.removeCellAt(index)
+          val child = parent.getChildAt(index)
+          (child as? CollectionListCellView)?.let { parent.cellDidUnmount(it) }
+          parent.removeViewAt(index)
         }
       }
     }
