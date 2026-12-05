@@ -186,6 +186,7 @@ The [Pages example](example/examples/PaginationExample.tsx) loads pages at both 
      On Android, React Native renders a synchronous event in a later frame (see [Limitations](#limitations)).
    - **Async:** items above and below the screen render in a React transition. This work does not block scrolling, so most items are ready before they come into view.
 4. **No jumps.** When the real height of an item replaces its estimate, the list moves the scroll position by the same amount. The items on screen stay in place.
+5. **Real positions for `measure`.** In the React Native layout, every item is at the top of the list, because native code positions the items. Before each frame, native code gives React Native the real position of each mounted cell, relative to the list, through the content origin of the Expo view (`ContentOriginRegistry` in `expo-modules-core`). So `measure` and `measureInWindow` on a view in an item give its position on screen. `Pressable` and `TextInput` use these positions to decide if a touch is still on the view.
 
 ## Example app
 
@@ -199,7 +200,7 @@ The [`example`](example) folder has an Expo app with eight lists. Each list is o
 | Contacts | 20,000 short rows with a `Switch`, and a sticky header for each letter. Many items fit on the screen, so each frame needs more new items. |
 | Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
-| Pages | Items 100 to 139 at the start. `onStartReached` adds 20 older items above the screen and `onEndReached` adds 20 newer items, after a delay. A header and a footer show the loading state, **Clear** shows the empty component, and a line shows the viewable items. A separator shows between two items. Buttons scroll Item 120 to the middle (`scrollToItem` with `viewPosition: 0.5`) and to offset 0 (`scrollToOffset`). |
+| Pages | Items 100 to 139 at the start. `onStartReached` adds 20 older items above the screen and `onEndReached` adds 20 newer items, after a delay. A header and a footer show the loading state, **Clear** shows the empty component, and a line shows the viewable items. A separator shows between two items. Buttons scroll Item 120 to the middle (`scrollToItem` with `viewPosition: 0.5`) and to offset 0 (`scrollToOffset`), and **Measure** shows the `measureInWindow` result of Item 120 and of the list. |
 | Scroll events | A Reanimated `useAnimatedScrollHandler` moves a header and a progress bar, and a log shows each scroll event. A button changes to the JavaScript event props. |
 
 ```sh
@@ -220,7 +221,7 @@ The example app has end-to-end tests in [`example/e2e`](example/e2e). They use t
 | --- | --- |
 | `chat.e2e.ts` | Chat opens with the newest message at the bottom of the list. The bubbles have a height and do not overlap, at open, after scrolls to older messages, and after a jump to the top and back to the end. Fewer than 100 items are mounted after the open. A sent message shows at the bottom when the list is at the end. When older messages show, a sent message does not move the list. |
 | `contacts.e2e.ts` | The "A" header stays pinned at the top of the list while the list scrolls. After **End**, "Z" is pinned. After **Top**, "A" shows again with its full height. Fewer than 100 items are mounted after the open. |
-| `pages.e2e.ts` | When older items load above the screen, an item on the screen stays at the same position. Scrolling up loads the next older page. Scrolling down loads newer pages until the last item and the "No newer items" footer. The first and last viewable items in the text are on the screen. **Clear** shows the empty component with the header and the footer. Item 120 scrolls to the middle, offset 0 shows the header at the top, and **End** shows the footer at the bottom. One separator shows between two items. |
+| `pages.e2e.ts` | When older items load above the screen, an item on the screen stays at the same position. Scrolling up loads the next older page. Scrolling down loads newer pages until the last item and the "No newer items" footer. The first and last viewable items in the text are on the screen. **Clear** shows the empty component with the header and the footer. Item 120 scrolls to the middle, offset 0 shows the header at the top, and **End** shows the footer at the bottom. One separator shows between two items. `measureInWindow` gives the position and height of Item 120 that the screen shows. |
 | `examples.e2e.ts` | Each example opens, scrolls and goes back to the home screen. |
 | `android-perf.e2e.ts` | Android only. With adb, after Chat or Contacts opens: the app has fewer than 1,000 views (each RecyclerView item is a view), and the idle list draws no more than 2 frames in 2 seconds. |
 
@@ -271,10 +272,8 @@ Measure your own items on a real device.
 - **iOS on React Native 0.88:** when a new item changes the layout, the list can ask for more items during layout. React Native 0.88 renders that request one frame late, so very fast flings can show blank items. React Native 0.89 fixes this.
 - **Android, sync timing:** React Native renders a synchronous event in its next `TIMERS_EVENTS` frame callback, so an item that needs a sync request can show blank for one or more frames. On React Native 0.88, a sync request also waits for an asynchronous event beat that is already scheduled; React Native 0.89 fixes that part. It matters when prerendering cannot keep up, for example at very high scroll speeds (see [Performance](#performance)), with a low `prerenderRatio`, with a busy JavaScript thread or on a slow device.
 - **Items outside the rendered range unmount**, as in `FlatList`. State inside an item is lost when the item scrolls far away. Keep that state outside the item.
-- **Measured positions of items are wrong.** React Native measures views from its own copy of the layout, in which every item is at the top of the list. Native code moves the items, and React Native does not know their real positions. So:
-  - `measure` and `measureInWindow` on a view in an item return a position near the top of the list, not the position on screen.
-  - `Pressable` and `TextInput` use these positions to decide if a touch is still on the view. A tap that moves a few points on an item that is not at the top of the list can be ignored. A tap that does not move works.
-  - A drag that starts on a `TextInput` while the keyboard is open can focus that `TextInput` when the drag ends.
+- **The element inspector can select the wrong view in the list.** React Native finds the view at a point from its own layout, in which every item is at the top of the list. `measure` and `measureInWindow` give the real positions (see [How it works](#how-it-works)), but this search does not use them.
+- **Touches that move, not tested again after the `measure` fix.** Before the fix, a tap that moved a few points on an item far from the top of the list could be ignored, and a drag that started on a `TextInput` while the keyboard was open could focus that `TextInput` when the drag ended. Both came from the wrong positions, which the fix corrects, but no test covers them yet.
 - **`TextInput` in items (tested on iOS only):**
   - Typing works, and a multiline field that grows moves the items below it.
   - Text that you keep outside the item stays after the item scrolls far away and comes back.

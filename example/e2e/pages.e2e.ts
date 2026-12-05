@@ -145,3 +145,28 @@ test('Pages draws a separator between two items', async ({ app, device, screen }
   );
   expect(between.length).toBe(1);
 });
+
+test('Pages measures an item where it is on the screen', async ({ app, screen }) => {
+  await app.open();
+  await openPages(screen);
+  await expect(screen.getByTestId('loaded')).toHaveText('Loaded: Item 80 to Item 139');
+  const list = await boxOf(screen.getByTestId('list'));
+  // Item 120 goes to the middle of the list, far from the top of the list.
+  await screen.getByTestId('scroll-middle').tap();
+  await expect(async () => {
+    const row = await boxOf(screen.getByTestId('row-120'));
+    expect(row.y - list.y).toBeGreaterThan(list.height / 4);
+  }, 'item 120 is in the middle').toPass({ timeout: 5_000 });
+  const row = await boxOf(screen.getByTestId('row-120'));
+
+  await screen.getByTestId('measure').tap();
+  const text = (await screen.getByTestId('measured').textContent()) ?? '';
+  const match = /Item 120 y=([\d.-]+) h=([\d.-]+) · List y=([\d.-]+) h=([\d.-]+)/.exec(text);
+  expect(match, `measured text: "${text}"`).not.toBeNull();
+  const [rowY, rowHeight, listY, listHeight] = match!.slice(1).map(Number);
+  // `measureInWindow` gives dp, and the device gives points (iOS) or pixels (Android). The list is
+  // not in a cell, so its size gives the scale.
+  const scale = list.height / listHeight;
+  expect(Math.abs((rowY - listY) * scale - (row.y - list.y))).toBeLessThanOrEqual(tolerance(list));
+  expect(Math.abs(rowHeight * scale - row.height)).toBeLessThanOrEqual(tolerance(list));
+});

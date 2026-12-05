@@ -18,6 +18,7 @@ import com.facebook.react.uimanager.events.Event
 import com.facebook.react.views.scroll.ScrollEvent
 import com.facebook.react.views.scroll.ScrollEventType
 import expo.modules.kotlin.AppContext
+import expo.modules.kotlin.jni.fabric.NativeStatePropsGetter
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import java.util.TreeMap
@@ -63,6 +64,8 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private val cellsByIndex = TreeMap<Int, CollectionListCellView>()
   // Cells whose height changed since the last update.
   private val resizedCells = HashSet<CollectionListCellView>()
+  // The positions of the mounted cells that React Native knows. See `publishCellOrigins`.
+  private val publishedOrigins = HashMap<CollectionListCellView, PublishedOrigin>()
   private var needsRemapCells = false
   private var needsReloadData = false
   private var needsLayout = false
@@ -137,6 +140,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       applyUpdates()
       passes++
     }
+    publishCellOrigins()
     true
   }
 
@@ -341,6 +345,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   }
 
   fun removeCell(cell: CollectionListCellView) {
+    unpublishOrigin(cell)
     reactChildren.remove(cell)
     if (cellsByIndex[cell.itemIndex] === cell) {
       cellsByIndex.remove(cell.itemIndex)
@@ -492,7 +497,91 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   override fun onDetachedFromWindow() {
     viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+    // The next frame after the list attaches again gives the positions again.
+    for (published in publishedOrigins.values) {
+      originRegistry.clearContentOrigin(published.tag)
+    }
+    publishedOrigins.clear()
     super.onDetachedFromWindow()
+  }
+
+  // MARK: - Cell positions for React Native
+
+  /**
+   * React Native measures views (`measure`, `measureInWindow`, and the touch areas of `Pressable`
+   * and `TextInput`) from its own layout, in which every cell is at the top of the list. The list
+   * gives React Native the real position of each mounted cell, relative to the list view, through
+   * the content origin of the Expo view. It runs before each frame draws, so it also follows scrolls.
+   */
+  private fun publishCellOrigins() {
+    if (reactChildren.isEmpty()) {
+      return
+    }
+    // A cell that is not on the screen is where the layout puts its item, from the first item on
+    // the screen.
+    var anchorPosition = -1
+    var anchorTop = 0
+    var anchorSum = 0L
+    for (cell in reactChildren) {
+      val tag = cell.id
+      if (tag <= 0) {
+        continue
+      }
+      var x: Float
+      var y: Float
+      val origin = originInList(cell)
+      if (origin != null) {
+        x = origin.first
+        y = origin.second
+      } else {
+        val index = cell.itemIndex
+        if (index !in 0 until itemCount) {
+          continue
+        }
+        if (anchorPosition < 0) {
+          val anchor = (0 until layoutManager.listChildCount)
+            .mapNotNull { layoutManager.getChildAt(it) as? ItemContainer }
+            .firstOrNull { !it.isSticky } ?: return
+          anchorPosition = layoutManager.getPosition(anchor)
+          anchorTop = layoutManager.getDecoratedTop(anchor)
+          anchorSum = sumOfHeights(anchorPosition)
+        }
+        x = recyclerView.left.toFloat()
+        y = recyclerView.top + anchorTop + (sumOfHeights(index) - anchorSum).toFloat()
+      }
+      x = PixelUtil.toDIPFromPixel(x)
+      y = PixelUtil.toDIPFromPixel(y)
+      val published = publishedOrigins[cell]
+      if (published != null && published.tag == tag && published.x == x && published.y == y) {
+        continue
+      }
+      if (published != null && published.tag != tag) {
+        originRegistry.clearContentOrigin(published.tag)
+      }
+      publishedOrigins[cell] = PublishedOrigin(tag, x, y)
+      originRegistry.setContentOrigin(tag, x.toDouble(), y.toDouble())
+    }
+  }
+
+  /** The position of a cell that is in the view tree of the list, in pixels, or null. */
+  private fun originInList(cell: CollectionListCellView): Pair<Float, Float>? {
+    var x = 0f
+    var y = 0f
+    var view: View = cell
+    while (view !== this) {
+      x += view.left + view.translationX
+      y += view.top + view.translationY
+      val parent = view.parent as? View ?: return null
+      x -= parent.scrollX
+      y -= parent.scrollY
+      view = parent
+    }
+    return x to y
+  }
+
+  private fun unpublishOrigin(cell: CollectionListCellView) {
+    // Not `cell.id`: React Native can change it before the cell is removed.
+    publishedOrigins.remove(cell)?.let { originRegistry.clearContentOrigin(it.tag) }
   }
 
   /**
@@ -1245,6 +1334,11 @@ private const val MAX_UPDATE_PASSES = 3
  * The synchronous render range request. React Native dispatches a synchronous event with a discrete
  * priority on the UI thread (`EventEmitter::experimental_flushSync`).
  */
+/** The position of a cell, in dp, that the list gave to React Native, and the tag of the cell then. */
+private data class PublishedOrigin(val tag: Int, val x: Float, val y: Float)
+
+private val originRegistry = NativeStatePropsGetter()
+
 private class SyncRenderRangeChangeEvent(
   surfaceId: Int,
   viewTag: Int,

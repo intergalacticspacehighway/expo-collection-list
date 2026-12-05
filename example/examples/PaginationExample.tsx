@@ -4,7 +4,14 @@ import {
   type CollectionListViewableItemsChangedInfo,
 } from 'expo-collection-list';
 import { memo, useCallback, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  type HostInstance,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 
 import { Header, pick } from './shared';
 
@@ -34,9 +41,29 @@ function createRows(from: number, to: number): Row[] {
   return rows;
 }
 
+// The mounted rows, for the Measure button.
+const rowViews = new Map<number, HostInstance>();
+
+function round(value: number): string {
+  return value.toFixed(1);
+}
+
 const RowItem = memo(function RowItem({ row }: { row: Row }) {
   return (
-    <View style={styles.row} testID={`row-${row.id}`}>
+    <View
+      ref={(view) => {
+        if (view == null) {
+          return;
+        }
+        rowViews.set(row.id, view);
+        return () => {
+          if (rowViews.get(row.id) === view) {
+            rowViews.delete(row.id);
+          }
+        };
+      }}
+      style={styles.row}
+      testID={`row-${row.id}`}>
       <Text style={styles.rowTitle}>{`Item ${row.id}`}</Text>
       <Text style={styles.rowText}>{row.text}</Text>
     </View>
@@ -71,6 +98,7 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
   const [rows, setRows] = useState(() => createRows(START_ID, START_ID + 2 * PAGE_SIZE - 1));
   const [counts, setCounts] = useState({ start: 0, end: 0 });
   const [viewable, setViewable] = useState('none');
+  const [measured, setMeasured] = useState('');
   const listRef = useRef<CollectionListMethods>(null);
   const loading = useRef({ start: false, end: false });
 
@@ -118,6 +146,24 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
     []
   );
 
+  // Shows where `measureInWindow` puts Item 120 and the list, so that a test can compare them with
+  // the screen.
+  const measure = useCallback(() => {
+    const row = rowViews.get(120);
+    const list = listRef.current as unknown as HostInstance | null;
+    if (row == null || list == null) {
+      setMeasured('Item 120 is not mounted');
+      return;
+    }
+    row.measureInWindow((_rowX, rowY, _rowWidth, rowHeight) => {
+      list.measureInWindow((_listX, listY, _listWidth, listHeight) => {
+        setMeasured(
+          `Item 120 y=${round(rowY)} h=${round(rowHeight)} · List y=${round(listY)} h=${round(listHeight)}`
+        );
+      });
+    });
+  }, []);
+
   const renderItem = useCallback(({ item }: { item: Row }) => <RowItem row={item} />, []);
 
   return (
@@ -164,7 +210,15 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
             testID="scroll-offset">
             <Text style={styles.buttonText}>Offset 0</Text>
           </Pressable>
+          <Pressable onPress={measure} style={styles.button} testID="measure">
+            <Text style={styles.buttonText}>Measure</Text>
+          </Pressable>
         </View>
+        {measured !== '' ? (
+          <Text style={styles.barText} testID="measured">
+            {measured}
+          </Text>
+        ) : null}
       </View>
       <CollectionList
         ListEmptyComponent={

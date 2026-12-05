@@ -2,6 +2,7 @@
 
 #import "ECLCollectionListController.h"
 
+#import <ExpoModulesCore/ContentOriginRegistry.h>
 #import <ExpoModulesCore/ExpoFabricViewObjC.h>
 #import <React/RCTEventDispatcherProtocol.h>
 #import <React/RCTScrollEvent.h>
@@ -13,6 +14,7 @@
 #import <algorithm>
 #import <cmath>
 #import <map>
+#import <unordered_map>
 #import <vector>
 
 using namespace facebook;
@@ -377,9 +379,19 @@ enum class ECLScrollEventType {
  * would not scroll.
  */
 @interface ECLCollectionView : UICollectionView
+// Called after each layout. A scroll lays out the collection view too.
+@property (nonatomic, copy, nullable) void (^didLayoutSubviews)(void);
 @end
 
 @implementation ECLCollectionView
+
+- (void)layoutSubviews
+{
+  [super layoutSubviews];
+  if (_didLayoutSubviews != nil) {
+    _didLayoutSubviews();
+  }
+}
 
 - (BOOL)touchesShouldCancelInContentView:(UIView *)view
 {
@@ -391,6 +403,14 @@ enum class ECLScrollEventType {
 #pragma mark - Controller
 
 typedef UIView<ECLCollectionListCell> ECLCell;
+
+namespace {
+// The position of a cell that the list gave to React Native, and the tag of the cell then.
+struct PublishedOrigin {
+  react::Tag tag{0};
+  CGPoint origin{};
+};
+} // namespace
 
 @interface ECLCollectionListController () <
     UICollectionViewDataSource,
@@ -420,6 +440,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   // Mounted cells by item index.
   std::map<NSInteger, __strong ECLCell *> _cellsByIndex;
   NSMutableSet<ECLCell *> *_mountedCells;
+  // The positions of the mounted cells that React Native knows, by cell. See
+  // `_publishCellOrigins`.
+  std::unordered_map<const void *, PublishedOrigin> _publishedOrigins;
   // Cells whose height changed since the last layout update.
   NSMutableSet<ECLCell *> *_resizedCells;
   BOOL _needsReloadData;
@@ -490,7 +513,13 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _layout = [ECLCollectionListLayout new];
     _layout.source = self;
 
-    _collectionView = [[ECLCollectionView alloc] initWithFrame:hostView.bounds collectionViewLayout:_layout];
+    ECLCollectionView *collectionView = [[ECLCollectionView alloc] initWithFrame:hostView.bounds
+                                                            collectionViewLayout:_layout];
+    __weak ECLCollectionListController *weakSelf = self;
+    collectionView.didLayoutSubviews = ^{
+      [weakSelf _publishCellOrigins];
+    };
+    _collectionView = collectionView;
     _collectionView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _collectionView.backgroundColor = [UIColor clearColor];
     _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
@@ -683,6 +712,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 
 - (void)unmountCell:(ECLCell *)cell
 {
+  [self _unpublishOriginOfCell:cell];
   auto it = _cellsByIndex.find(cell.itemIndex);
   if (it != _cellsByIndex.end() && it->second == cell) {
     _cellsByIndex.erase(it);
@@ -935,6 +965,70 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
   [self _setScrollTarget:std::min(_initialScrollIndex, _itemCount - 1) viewPosition:0 viewOffset:0];
   _needsLayoutUpdate = YES;
+}
+
+- (void)dealloc
+{
+  for (const auto &entry : _publishedOrigins) {
+    expo::ContentOriginRegistry::clear(entry.second.tag);
+  }
+}
+
+#pragma mark - Cell positions for React Native
+
+/*
+ * React Native measures views (`measure`, `measureInWindow`, and the touch
+ * areas of `Pressable` and `TextInput`) from its own layout, in which every
+ * cell is at the top of the list. The list gives React Native the real
+ * position of each mounted cell, relative to the list view, through the
+ * content origin of the Expo view. The position changes on each scroll.
+ */
+- (void)_publishCellOrigins
+{
+  UIView *hostView = _hostView;
+  if (hostView == nil) {
+    return;
+  }
+  // Content position 0 of the collection view, in the coordinates of the list view.
+  CGPoint contentOrigin = [_collectionView convertPoint:CGPointZero toView:hostView];
+  for (ECLCell *cell in _mountedCells) {
+    auto tag = (react::Tag)cell.tag;
+    if (tag <= 0) {
+      continue;
+    }
+    CGPoint origin;
+    NSInteger index = cell.itemIndex;
+    if ([cell isDescendantOfView:_collectionView]) {
+      // A hosted cell, also the pinned sticky item.
+      origin = [cell convertPoint:CGPointZero toView:hostView];
+    } else if (index >= 0 && index < (NSInteger)_tops.size()) {
+      // A cell that is not on the screen is where the layout puts its item.
+      origin = CGPointMake(contentOrigin.x, contentOrigin.y + _tops[index]);
+    } else {
+      continue;
+    }
+    auto &published = _publishedOrigins[(__bridge const void *)cell];
+    if (published.tag == tag && std::abs(published.origin.x - origin.x) < 0.01 &&
+        std::abs(published.origin.y - origin.y) < 0.01) {
+      continue;
+    }
+    if (published.tag != 0 && published.tag != tag) {
+      expo::ContentOriginRegistry::clear(published.tag);
+    }
+    published.tag = tag;
+    published.origin = origin;
+    expo::ContentOriginRegistry::set(tag, react::Point{.x = (react::Float)origin.x, .y = (react::Float)origin.y});
+  }
+}
+
+- (void)_unpublishOriginOfCell:(ECLCell *)cell
+{
+  // Not `cell.tag`: React Native can clear it before the cell unmounts.
+  auto it = _publishedOrigins.find((__bridge const void *)cell);
+  if (it != _publishedOrigins.end()) {
+    expo::ContentOriginRegistry::clear(it->second.tag);
+    _publishedOrigins.erase(it);
+  }
 }
 
 - (void)hostDidMoveToWindow
