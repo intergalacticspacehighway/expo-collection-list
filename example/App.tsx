@@ -7,6 +7,7 @@ import { ChatExample } from './examples/ChatExample';
 import { ContactsExample } from './examples/ContactsExample';
 import { FeedExample } from './examples/FeedExample';
 import { FormExample } from './examples/FormExample';
+import { PaginationExample } from './examples/PaginationExample';
 import { PhotosExample } from './examples/PhotosExample';
 import { ScrollEventsExample } from './examples/ScrollEventsExample';
 import { StoreExample } from './examples/StoreExample';
@@ -42,6 +43,12 @@ const EXAMPLES = {
     title: 'Store',
     description: 'Horizontal carousels inside the list, large banners and ranked app rows.',
     Component: StoreExample,
+  },
+  pages: {
+    title: 'Pages',
+    description:
+      'Loads older items at the start and newer items at the end. Header, footer, empty component and viewable items.',
+    Component: PaginationExample,
   },
   scroll: {
     title: 'Scroll events',

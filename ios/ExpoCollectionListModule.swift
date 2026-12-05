@@ -13,7 +13,10 @@ public class ExpoCollectionListModule: Module {
         "onScrollBeginDrag",
         "onScrollEndDrag",
         "onMomentumScrollBegin",
-        "onMomentumScrollEnd"
+        "onMomentumScrollEnd",
+        "onEndReached",
+        "onStartReached",
+        "onViewableRangeChange"
       )
 
       Prop("itemCount") { (view: CollectionListView, itemCount: Int) in
@@ -38,6 +41,30 @@ public class ExpoCollectionListModule: Module {
 
       Prop("stickyHeaderIndices") { (view: CollectionListView, indices: [Int]?) in
         view.controller.setStickyHeaderIndices((indices ?? []).map { NSNumber(value: $0) })
+      }
+
+      Prop("onEndReachedThreshold") { (view: CollectionListView, threshold: Double?) in
+        view.controller.setOnEndReachedThreshold(CGFloat(threshold ?? -1))
+      }
+
+      Prop("onStartReachedThreshold") { (view: CollectionListView, threshold: Double?) in
+        view.controller.setOnStartReachedThreshold(CGFloat(threshold ?? -1))
+      }
+
+      Prop("viewabilityThreshold") { (view: CollectionListView, threshold: Double?) in
+        view.controller.setViewabilityThreshold(CGFloat(threshold ?? -1))
+      }
+
+      Prop("viewabilityAreaMode") { (view: CollectionListView, areaMode: Bool?) in
+        view.controller.setViewabilityAreaMode(areaMode ?? false)
+      }
+
+      // [id, index, count]
+      Prop("itemsInserted") { (view: CollectionListView, insert: [Int]?) in
+        guard let insert, insert.count == 3 else {
+          return
+        }
+        view.controller.setItemsInserted(id: insert[0], index: insert[1], count: insert[2])
       }
 
       Prop("showsVerticalScrollIndicator") { (view: CollectionListView, shows: Bool?) in

@@ -41,6 +41,9 @@ import kotlin.math.roundToInt
  */
 class CollectionListView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   private val onRenderRangeChange by EventDispatcher<Map<String, Any>>()
+  private val onEndReached by EventDispatcher<Map<String, Any>>()
+  private val onStartReached by EventDispatcher<Map<String, Any>>()
+  private val onViewableRangeChange by EventDispatcher<Map<String, Any>>()
 
   private val recyclerView = RecyclerView(context)
   private val layoutManager = ListLayoutManager(context)
@@ -88,6 +91,27 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private var scrollState = RecyclerView.SCROLL_STATE_IDLE
   private var isMomentumScrolling = false
 
+  // `onEndReached` and `onStartReached`: the threshold in visible lengths (or -1 when there is no
+  // callback), and the item count for which the event was sent, or -1. The event is sent again when
+  // the item count changes, or after the list leaves the threshold.
+  private var endThreshold = -1f
+  private var startThreshold = -1f
+  private var sentEndForItemCount = -1
+  private var sentStartForItemCount = -1
+
+  // `onViewableRangeChange`: the fraction of the item (or of the visible area, in area mode) that
+  // must be visible, or -1 when there is no callback.
+  private var viewabilityThreshold = -1f
+  private var viewabilityAreaMode = false
+  private var lastViewableRange: IntRange? = null
+  private var hasSentViewableRange = false
+
+  // Items inserted at `pendingInsertIndex`, from the `itemsInserted` prop. The next update moves the
+  // heights and keeps the visible items in place.
+  private var lastInsertId = 0
+  private var pendingInsertIndex = 0
+  private var pendingInsertCount = 0
+
   // `requestLayout` can run in the superclass constructor, before the fields above exist.
   private var isInitialized = false
   // True while `applyUpdates` runs. It lays out the RecyclerView itself, so the layout requests that
@@ -122,6 +146,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
           }
           updateRenderRange()
           dispatchScrollEvent()
+          updateEdgesAndViewability()
         }
 
         override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -212,6 +237,45 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       layoutManager.stickyIndices = sorted
       recyclerView.requestLayout()
     }
+  }
+
+  fun setOnEndReachedThreshold(threshold: Float) {
+    endThreshold = threshold
+    sentEndForItemCount = -1
+    scheduleUpdate()
+  }
+
+  fun setOnStartReachedThreshold(threshold: Float) {
+    startThreshold = threshold
+    sentStartForItemCount = -1
+    scheduleUpdate()
+  }
+
+  fun setViewabilityThreshold(threshold: Float) {
+    viewabilityThreshold = threshold
+    hasSentViewableRange = false
+    scheduleUpdate()
+  }
+
+  fun setViewabilityAreaMode(areaMode: Boolean) {
+    viewabilityAreaMode = areaMode
+    hasSentViewableRange = false
+    scheduleUpdate()
+  }
+
+  /** `count` items were inserted at `index`. The id changes for each insert. */
+  fun setItemsInserted(insertId: Int, index: Int, count: Int) {
+    if (insertId == lastInsertId) {
+      return
+    }
+    lastInsertId = insertId
+    if (count <= 0 || index < 0) {
+      return
+    }
+    pendingInsertIndex = index
+    pendingInsertCount = count
+    needsReloadData = true
+    scheduleUpdate()
   }
 
   fun setShowsVerticalScrollIndicator(shows: Boolean) {
@@ -323,6 +387,36 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     return true
   }
 
+  /**
+   * Moves the heights of the items at and after the insert index by the insert count. The new items
+   * are not measured. `setItemCount` has already added the new items at the end of `heights`.
+   */
+  private fun applyPendingInsert(index: Int, count: Int): Boolean {
+    if (count <= 0 || index + count > itemCount || heights.size != itemCount) {
+      return false
+    }
+    val moved = IntArray(itemCount)
+    for (i in 0 until index) {
+      moved[i] = heights[i]
+    }
+    for (i in index until index + count) {
+      moved[i] = -1
+    }
+    for (i in index + count until itemCount) {
+      moved[i] = heights[i - count]
+    }
+    heights = moved
+    measuredSum = 0L
+    measuredCount = 0
+    for (height in heights) {
+      if (height >= 0) {
+        measuredSum += height
+        measuredCount++
+      }
+    }
+    return true
+  }
+
   private fun estimatedHeight(): Int =
     if (measuredCount > 0) (measuredSum / measuredCount).toInt() else estimatedItemSize.roundToInt()
 
@@ -383,10 +477,22 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       isApplyingUpdates = false
     }
     updateRenderRange()
+    updateEdgesAndViewability()
   }
 
   private fun applyPendingUpdates() {
     applyInitialScrollIndexIfNeeded()
+    // Items inserted above others: move the heights before the cells record theirs at the new
+    // indices. The RecyclerView still has the old positions until the data reloads.
+    val insertIndex = pendingInsertIndex
+    var insertCount = pendingInsertCount
+    pendingInsertCount = 0
+    if (insertCount > 0 && !applyPendingInsert(insertIndex, insertCount)) {
+      insertCount = 0
+    }
+    if (insertCount > 0 && scrollTargetIndex >= insertIndex) {
+      scrollTargetIndex += insertCount
+    }
     val changedIndices = HashSet<Int>()
     if (needsRemapCells) {
       needsRemapCells = false
@@ -414,7 +520,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
         // The scroll target replaces the anchor.
         layoutManager.scrollToPositionWithOffset(scrollTargetIndex, 0)
       } else {
-        keepAnchor(changedIndices)
+        keepAnchor(changedIndices, insertIndex, insertCount)
       }
     }
     if (needsReloadData) {
@@ -435,9 +541,40 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
   }
 
-  private fun keepAnchor(changedIndices: Set<Int>) {
+  /**
+   * Keeps one item in place. The children have the positions from before this update, so a position
+   * at or after an insert moves by the insert count.
+   */
+  private fun keepAnchor(changedIndices: Set<Int>, insertIndex: Int = 0, insertCount: Int = 0) {
+    fun newPosition(position: Int): Int =
+      if (insertCount > 0 && position >= insertIndex) position + insertCount else position
     // The pinned sticky item is the last child. It is not in the order of the list.
     val childCount = layoutManager.listChildCount
+    if (insertCount > 0) {
+      // Keep the first old item after the insert in place when it is on the screen (for example,
+      // below a header at the top), so that the inserted items go above the screen. Otherwise keep
+      // the first visible item.
+      var anchor: View? = null
+      for (childIndex in 0 until childCount) {
+        val child = recyclerView.getChildAt(childIndex) ?: continue
+        val position = recyclerView.getChildAdapterPosition(child)
+        if (position == RecyclerView.NO_POSITION || layoutManager.getDecoratedBottom(child) <= recyclerView.paddingTop) {
+          continue
+        }
+        if (anchor == null) {
+          anchor = child
+        }
+        if (position >= insertIndex) {
+          anchor = child
+          break
+        }
+      }
+      anchor?.let { child ->
+        val position = recyclerView.getChildAdapterPosition(child)
+        layoutManager.scrollToPositionWithOffset(newPosition(position), layoutManager.getDecoratedTop(child) - recyclerView.paddingTop)
+      }
+      return
+    }
     if (lastScrollDy >= 0 || recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
       if (childCount == 0) {
         return
@@ -545,6 +682,88 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val surfaceId = UIManagerHelper.getSurfaceId(this)
     UIManagerHelper.getEventDispatcher(reactContext)
       ?.dispatchEvent(SyncRenderRangeChangeEvent(surfaceId, id, range.first, range.last))
+  }
+
+  // MARK: - Edges and viewability
+
+  /**
+   * Sends `onEndReached` and `onStartReached` when an edge of the content is within its threshold,
+   * and `onViewableRangeChange` when the viewable items change. The list must have gone to
+   * `initialScrollIndex` first, so that the first layout at the top does not count.
+   */
+  private fun updateEdgesAndViewability() {
+    val viewport = recyclerView.height - recyclerView.paddingTop - recyclerView.paddingBottom
+    if (!didApplyInitialScrollIndex || itemCount == 0 || viewport <= 0 || !isAttachedToWindow) {
+      return
+    }
+    if (endThreshold >= 0 || startThreshold >= 0) {
+      val offset = contentOffsetY().toLong()
+      if (endThreshold >= 0) {
+        val distance = sumOfHeights(itemCount) - (offset + viewport)
+        if (distance <= endThreshold * viewport) {
+          if (sentEndForItemCount != itemCount) {
+            sentEndForItemCount = itemCount
+            onEndReached(mapOf("distance" to PixelUtil.toDIPFromPixel(max(0L, distance).toFloat()).toDouble()))
+          }
+        } else {
+          sentEndForItemCount = -1
+        }
+      }
+      if (startThreshold >= 0) {
+        if (offset <= startThreshold * viewport) {
+          if (sentStartForItemCount != itemCount) {
+            sentStartForItemCount = itemCount
+            onStartReached(mapOf("distance" to PixelUtil.toDIPFromPixel(offset.toFloat()).toDouble()))
+          }
+        } else {
+          sentStartForItemCount = -1
+        }
+      }
+    }
+    if (viewabilityThreshold >= 0) {
+      val viewable = viewableRange(viewport)
+      if (!hasSentViewableRange || viewable != lastViewableRange) {
+        hasSentViewableRange = true
+        lastViewableRange = viewable
+        onViewableRangeChange(mapOf("first" to (viewable?.first ?: -1), "last" to (viewable?.last ?: -1)))
+      }
+    }
+  }
+
+  /** The range of items whose visible part passes the viewability threshold, or null. */
+  private fun viewableRange(viewport: Int): IntRange? {
+    val top = recyclerView.paddingTop
+    val bottom = top + viewport
+    var first = -1
+    var last = -1
+    // The pinned sticky item is the last child. It is not in the order of the list.
+    for (childIndex in 0 until layoutManager.listChildCount) {
+      val child = recyclerView.getChildAt(childIndex) ?: continue
+      val position = recyclerView.getChildAdapterPosition(child)
+      if (position == RecyclerView.NO_POSITION) {
+        continue
+      }
+      val childTop = layoutManager.getDecoratedTop(child)
+      val childBottom = layoutManager.getDecoratedBottom(child)
+      val visible = min(childBottom, bottom) - max(childTop, top)
+      if (visible <= 0) {
+        continue
+      }
+      val isViewable =
+        (childTop >= top && childBottom <= bottom) ||
+          viewabilityThreshold <= 0f ||
+          run {
+            val total = if (viewabilityAreaMode) viewport else childBottom - childTop
+            total > 0 && visible.toFloat() / total >= viewabilityThreshold
+          }
+      if (isViewable) {
+        if (first < 0 || position < first) {
+          first = position
+        }
+        last = max(last, position)
+      }
+    }
+    return if (first >= 0) first..last else null
   }
 
   // MARK: - Scroll events

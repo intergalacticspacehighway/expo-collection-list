@@ -56,6 +56,19 @@ NS_ASSUME_NONNULL_BEGIN
 // The minimum time between two `onScroll` events, in milliseconds, as in a
 // React Native `ScrollView`.
 - (void)setScrollEventThrottle:(double)scrollEventThrottle NS_SWIFT_NAME(setScrollEventThrottle(_:));
+// Distances from the end and the start, in visible lengths, at which the list
+// sends `onEndReached` and `onStartReached`, or -1 for no event.
+- (void)setOnEndReachedThreshold:(CGFloat)threshold NS_SWIFT_NAME(setOnEndReachedThreshold(_:));
+- (void)setOnStartReachedThreshold:(CGFloat)threshold NS_SWIFT_NAME(setOnStartReachedThreshold(_:));
+// The fraction of an item (or, in area mode, of the visible area) that must be
+// visible for the item to be viewable, or -1 for no `onViewableRangeChange`.
+- (void)setViewabilityThreshold:(CGFloat)threshold NS_SWIFT_NAME(setViewabilityThreshold(_:));
+- (void)setViewabilityAreaMode:(BOOL)areaMode NS_SWIFT_NAME(setViewabilityAreaMode(_:));
+// `count` items were inserted at `index`. The id changes for each insert. The
+// items on the screen keep their position.
+- (void)setItemsInsertedWithId:(NSInteger)insertId
+                       atIndex:(NSInteger)index
+                         count:(NSInteger)count NS_SWIFT_NAME(setItemsInserted(id:index:count:));
 
 - (void)mountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(mountCell(_:));
 - (void)unmountCell:(UIView<ECLCollectionListCell> *)cell NS_SWIFT_NAME(unmountCell(_:));

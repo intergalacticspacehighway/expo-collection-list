@@ -20,6 +20,9 @@ class ExpoCollectionListModule : Module() {
         "onScrollEndDrag",
         "onMomentumScrollBegin",
         "onMomentumScrollEnd",
+        "onEndReached",
+        "onStartReached",
+        "onViewableRangeChange",
       )
 
       Prop("itemCount") { view: CollectionListView, itemCount: Int ->
@@ -44,6 +47,29 @@ class ExpoCollectionListModule : Module() {
 
       Prop("stickyHeaderIndices") { view: CollectionListView, indices: List<Int>? ->
         view.setStickyHeaderIndices(indices ?: emptyList())
+      }
+
+      Prop("onEndReachedThreshold") { view: CollectionListView, threshold: Double? ->
+        view.setOnEndReachedThreshold((threshold ?: -1.0).toFloat())
+      }
+
+      Prop("onStartReachedThreshold") { view: CollectionListView, threshold: Double? ->
+        view.setOnStartReachedThreshold((threshold ?: -1.0).toFloat())
+      }
+
+      Prop("viewabilityThreshold") { view: CollectionListView, threshold: Double? ->
+        view.setViewabilityThreshold((threshold ?: -1.0).toFloat())
+      }
+
+      Prop("viewabilityAreaMode") { view: CollectionListView, areaMode: Boolean? ->
+        view.setViewabilityAreaMode(areaMode ?: false)
+      }
+
+      // [id, index, count]
+      Prop("itemsInserted") { view: CollectionListView, insert: List<Int>? ->
+        if (insert != null && insert.size == 3) {
+          view.setItemsInserted(insert[0], insert[1], insert[2])
+        }
       }
 
       Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->

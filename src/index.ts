@@ -4,4 +4,8 @@ export type {
   CollectionListProps,
   CollectionListRenderItemInfo,
   CollectionListScrollEvent,
+  CollectionListComponent,
+  CollectionListViewabilityConfig,
+  CollectionListViewableItemsChangedInfo,
+  CollectionListViewToken,
 } from './CollectionList';

@@ -448,6 +448,28 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   NSTimeInterval _scrollEventThrottle;
   NSTimeInterval _lastScrollEventTime;
   BOOL _isUserTriggeredScrolling;
+
+  // `onEndReached` and `onStartReached`: the threshold in visible lengths (or
+  // -1 when there is no callback), and the item count for which the event was
+  // sent, or -1. The event is sent again when the item count changes, or after
+  // the list leaves the threshold.
+  CGFloat _endThreshold;
+  CGFloat _startThreshold;
+  NSInteger _sentEndForItemCount;
+  NSInteger _sentStartForItemCount;
+
+  // `onViewableRangeChange`: the fraction of the item (or of the visible area,
+  // in area mode) that must be visible, or -1 when there is no callback.
+  CGFloat _viewabilityThreshold;
+  BOOL _viewabilityAreaMode;
+  IndexRange _lastViewableRange;
+  BOOL _hasSentViewableRange;
+
+  // Items inserted at `_pendingInsertIndex`, from the `itemsInserted` prop. The
+  // next layout update moves the heights and keeps the visible items in place.
+  NSInteger _lastInsertId;
+  NSInteger _pendingInsertIndex;
+  NSInteger _pendingInsertCount;
 }
 
 - (instancetype)initWithHostView:(UIView *)hostView
@@ -479,6 +501,9 @@ typedef UIView<ECLCollectionListCell> ECLCell;
     _estimatedItemSize = 50;
     _prerenderRatio = 1;
     _initialScrollIndex = -1;
+    _endThreshold = -1;
+    _startThreshold = -1;
+    _viewabilityThreshold = -1;
     [self _resetState];
   }
   return self;
@@ -505,6 +530,11 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
   _didApplyInitialScrollIndex = NO;
+  _sentEndForItemCount = -1;
+  _sentStartForItemCount = -1;
+  _lastViewableRange = kEmptyRange;
+  _hasSentViewableRange = NO;
+  _pendingInsertCount = 0;
 }
 
 #pragma mark - Props
@@ -580,6 +610,48 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
   _layout.stickyIndices = indices;
   [_layout invalidateLayout];
+}
+
+- (void)setOnEndReachedThreshold:(CGFloat)threshold
+{
+  _endThreshold = threshold;
+  _sentEndForItemCount = -1;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)setOnStartReachedThreshold:(CGFloat)threshold
+{
+  _startThreshold = threshold;
+  _sentStartForItemCount = -1;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)setViewabilityThreshold:(CGFloat)threshold
+{
+  _viewabilityThreshold = threshold;
+  _hasSentViewableRange = NO;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)setViewabilityAreaMode:(BOOL)areaMode
+{
+  _viewabilityAreaMode = areaMode;
+  _hasSentViewableRange = NO;
+  [self _setNeedsLayoutUpdate];
+}
+
+- (void)setItemsInsertedWithId:(NSInteger)insertId atIndex:(NSInteger)index count:(NSInteger)count
+{
+  if (insertId == _lastInsertId) {
+    return;
+  }
+  _lastInsertId = insertId;
+  if (count <= 0 || index < 0) {
+    return;
+  }
+  _pendingInsertIndex = index;
+  _pendingInsertCount = count;
+  [self _setNeedsLayoutUpdate];
 }
 
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
@@ -706,6 +778,33 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   [self _invalidateTopsFromIndex:index];
 }
 
+/*
+ * Moves the heights of the items at and after the insert index by the insert
+ * count. The new items are not measured. `setItemCount:` has already added the
+ * new items at the end of `_heights`.
+ */
+- (BOOL)_applyPendingInsert
+{
+  NSInteger index = _pendingInsertIndex;
+  NSInteger count = _pendingInsertCount;
+  _pendingInsertCount = 0;
+  if (count <= 0 || index + count > _itemCount || (NSInteger)_heights.size() != _itemCount) {
+    return NO;
+  }
+  _heights.insert(_heights.begin() + index, count, -1);
+  _heights.resize(_itemCount);
+  _measuredSum = 0;
+  _measuredCount = 0;
+  for (CGFloat height : _heights) {
+    if (height >= 0) {
+      _measuredSum += height;
+      _measuredCount++;
+    }
+  }
+  [self _invalidateTopsFromIndex:index];
+  return YES;
+}
+
 - (void)_invalidateTopsFromIndex:(NSInteger)index
 {
   _topsDirtyFrom = std::min(_topsDirtyFrom, index);
@@ -804,6 +903,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   [self _applyInitialScrollIndexIfNeeded];
   [self _applyLayoutUpdateIfNeeded];
   [self _updateRenderRange];
+  [self _updateEdgesAndViewability];
 }
 
 /*
@@ -850,6 +950,14 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
   _needsLayoutUpdate = NO;
 
+  // Items inserted above others: move the heights before the cells record
+  // theirs at the new indices.
+  NSInteger insertIndex = _pendingInsertIndex;
+  NSInteger insertCount = _pendingInsertCount;
+  if (insertCount > 0 && ![self _applyPendingInsert]) {
+    insertCount = 0;
+  }
+
   [self _remapCellsIfNeeded];
   [self _recordResizedCells];
 
@@ -859,10 +967,23 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   NSInteger oldItemCount = (NSInteger)_tops.size() - 1;
   NSInteger anchorIndex = -1;
   CGFloat anchorTop = 0;
-  if (offsetY > 0 && oldItemCount > 0 && _itemCount > 0) {
+  if ((offsetY > 0 || insertCount > 0) && oldItemCount > 0 && _itemCount > 0) {
     auto it = std::upper_bound(_tops.begin() + 1, _tops.end(), offsetY);
     anchorIndex = std::clamp<NSInteger>(it - (_tops.begin() + 1), 0, oldItemCount - 1);
     anchorTop = _tops[anchorIndex];
+    if (insertCount > 0) {
+      // Keep the first old item after the insert in place when it is on the
+      // screen (for example, below a header at the top), so that the inserted
+      // items go above the screen.
+      if (anchorIndex < insertIndex && insertIndex < oldItemCount &&
+          _tops[insertIndex] < offsetY + _collectionView.bounds.size.height) {
+        anchorIndex = insertIndex;
+        anchorTop = _tops[insertIndex];
+      }
+      if (anchorIndex >= insertIndex) {
+        anchorIndex += insertCount;
+      }
+    }
     if (anchorIndex >= _itemCount) {
       anchorIndex = -1;
     }
@@ -1013,6 +1134,91 @@ typedef UIView<ECLCollectionListCell> ECLCell;
   }
 }
 
+#pragma mark - Edges and viewability
+
+/*
+ * Sends `onEndReached` and `onStartReached` when an edge of the content is
+ * within its threshold, and `onViewableRangeChange` when the viewable items
+ * change. The list must have gone to `initialScrollIndex` first, so that the
+ * first layout at the top does not count.
+ */
+- (void)_updateEdgesAndViewability
+{
+  ExpoFabricViewObjC *hostView = _hostView;
+  CGFloat height = _collectionView.bounds.size.height;
+  if (!_didApplyInitialScrollIndex || _itemCount == 0 || height <= 0 || hostView.window == nil) {
+    return;
+  }
+  CGFloat offset = _collectionView.contentOffset.y;
+  CGFloat contentHeight = [self layoutContentHeight];
+
+  if (_endThreshold >= 0) {
+    CGFloat distance = contentHeight - (offset + height);
+    if (distance <= _endThreshold * height) {
+      if (_sentEndForItemCount != _itemCount) {
+        _sentEndForItemCount = _itemCount;
+        [hostView dispatchEvent:@"onEndReached" payload:@{@"distance" : @(std::max<CGFloat>(0, distance))}];
+      }
+    } else {
+      _sentEndForItemCount = -1;
+    }
+  }
+
+  if (_startThreshold >= 0) {
+    CGFloat distance = offset;
+    if (distance <= _startThreshold * height) {
+      if (_sentStartForItemCount != _itemCount) {
+        _sentStartForItemCount = _itemCount;
+        [hostView dispatchEvent:@"onStartReached" payload:@{@"distance" : @(std::max<CGFloat>(0, distance))}];
+      }
+    } else {
+      _sentStartForItemCount = -1;
+    }
+  }
+
+  if (_viewabilityThreshold >= 0) {
+    IndexRange viewable = [self _viewableRangeFromOffset:offset height:height];
+    if (!_hasSentViewableRange || !(viewable == _lastViewableRange)) {
+      _hasSentViewableRange = YES;
+      _lastViewableRange = viewable;
+      [hostView dispatchEvent:@"onViewableRangeChange"
+                      payload:@{
+                        @"first" : @(viewable.isEmpty() ? -1 : viewable.first),
+                        @"last" : @(viewable.isEmpty() ? -1 : viewable.last)
+                      }];
+    }
+  }
+}
+
+- (BOOL)_isItemViewable:(NSInteger)index offset:(CGFloat)offset height:(CGFloat)height
+{
+  CGFloat top = _tops[index];
+  CGFloat bottom = _tops[index + 1];
+  CGFloat visible = std::min(bottom, offset + height) - std::max(top, offset);
+  if (visible <= 0) {
+    return NO;
+  }
+  if ((top >= offset && bottom <= offset + height) || _viewabilityThreshold <= 0) {
+    return YES;
+  }
+  CGFloat total = _viewabilityAreaMode ? height : bottom - top;
+  return total > 0 && visible / total >= _viewabilityThreshold;
+}
+
+- (IndexRange)_viewableRangeFromOffset:(CGFloat)offset height:(CGFloat)height
+{
+  IndexRange visible = [self _rangeOfItemsFromOffset:offset toOffset:offset + height];
+  NSInteger first = visible.first;
+  NSInteger last = visible.last;
+  while (first <= last && ![self _isItemViewable:first offset:offset height:height]) {
+    first++;
+  }
+  while (last >= first && ![self _isItemViewable:last offset:offset height:height]) {
+    last--;
+  }
+  return first <= last ? IndexRange{first, last} : kEmptyRange;
+}
+
 #pragma mark - UICollectionViewDataSource
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section
@@ -1035,6 +1241,7 @@ typedef UIView<ECLCollectionListCell> ECLCell;
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
 {
   [self _updateRenderRange];
+  [self _updateEdgesAndViewability];
   NSTimeInterval now = CACurrentMediaTime();
   if (_lastScrollEventTime == 0 || now - _lastScrollEventTime > _scrollEventThrottle) {
     _lastScrollEventTime = now;

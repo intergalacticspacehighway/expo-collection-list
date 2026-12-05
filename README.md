@@ -69,6 +69,17 @@ export function Messages({ messages }: { messages: Message[] }) {
 | `prerenderRatio` | `number` | `1` | How far to render ahead of the screen, above and below, in screen heights. |
 | `showsVerticalScrollIndicator` | `boolean` | `true` | |
 | `stickyHeaderIndices` | `number[]` | | Indices of the items that stick to the top of the list, as in a `ScrollView`. See [Sticky headers](#sticky-headers). |
+| `ListHeaderComponent` | component or element | | Rendered above the first item. |
+| `ListHeaderComponentStyle` | `StyleProp<ViewStyle>` | | Style of the view around the header. |
+| `ListFooterComponent` | component or element | | Rendered below the last item. |
+| `ListFooterComponentStyle` | `StyleProp<ViewStyle>` | | Style of the view around the footer. |
+| `ListEmptyComponent` | component or element | | Rendered in place of the items when `data` is empty. The header and the footer still show. |
+| `onEndReached` | `({ distanceFromEnd }) => void` | | Called when the end of the content comes within `onEndReachedThreshold`. See [Pagination](#pagination). |
+| `onEndReachedThreshold` | `number` | `2` | Distance from the end, in visible lengths of the list, at which `onEndReached` is called. |
+| `onStartReached` | `({ distanceFromStart }) => void` | | Called when the start of the content comes within `onStartReachedThreshold`. See [Pagination](#pagination). |
+| `onStartReachedThreshold` | `number` | `2` | Distance from the start, in visible lengths of the list, at which `onStartReached` is called. |
+| `onViewableItemsChanged` | `({ viewableItems, changed }) => void` | | Called when the viewable items change, as in a `FlatList`. Each token has `item`, `key`, `index` and `isViewable`. The header, the footer and the empty component are not items. |
+| `viewabilityConfig` | `{ itemVisiblePercentThreshold?, viewAreaCoveragePercentThreshold?, minimumViewTime? }` | | When an item is viewable, as in a `FlatList`. Without a threshold, an item is viewable when any part of it is on the screen. A fully visible item is always viewable. `waitForInteraction` is not supported. |
 | `onScroll` | `(event) => void` | | Called for each scroll. The event is the same as a `ScrollView` scroll event (`contentOffset`, `contentSize`, `layoutMeasurement`, `contentInset`, `zoomScale`). It can also be a Reanimated scroll handler (see [Scroll events](#scroll-events)). |
 | `onScrollBeginDrag` | `(event) => void` | | Called when the user starts to drag the list. |
 | `onScrollEndDrag` | `(event) => void` | | Called when the user stops dragging the list. The event also has `velocity`. |
@@ -137,6 +148,30 @@ Give a sticky item an opaque background. The items below it scroll under it.
 
 The [Contacts example](example/examples/ContactsExample.tsx) pins a header for each letter.
 
+### Pagination
+
+`onEndReached` and `onStartReached` work as in a `FlatList`. Native code checks the distance to each edge on each scroll and after each layout, so they need no `onScroll` prop.
+
+- The list calls each callback once when its edge comes within the threshold.
+- It calls the callback again when the number of items changes while the edge is still near, or when the list scrolls away from the edge and back. So a callback that adds items is called again until the edge is far enough.
+- The list does not call them when `data` is empty, and not before it goes to `initialScrollIndex`.
+
+When items are added at the start of `data`, the items on the screen keep their position, as with `maintainVisibleContentPosition`. The list finds the old first item in the new `data` by its key, so `keyExtractor` must give stable keys. Native code moves the measured heights by the number of new items, and keeps the first old item on the screen in place. So a chat can load older messages above the screen while the user reads.
+
+```tsx
+<CollectionList
+  data={messages}
+  keyExtractor={(message) => message.id}
+  renderItem={renderItem}
+  initialScrollIndex={messages.length - 1}
+  onStartReached={loadOlderMessages} // adds items at the start of `messages`
+  onEndReached={loadNewerMessages} // adds items at the end
+  ListHeaderComponent={hasOlder ? <ActivityIndicator /> : null}
+/>
+```
+
+The [Pages example](example/examples/PaginationExample.tsx) loads pages at both ends, with a header, a footer, an empty component and `onViewableItemsChanged`.
+
 ## How it works
 
 1. **Native side scrolls.** A `UICollectionView` (iOS) or a `RecyclerView` (Android) controls scrolling, cell reuse and item positions. It uses the measured height of each rendered item and an estimate for the other items.
@@ -149,7 +184,7 @@ The [Contacts example](example/examples/ContactsExample.tsx) pins a header for e
 
 ## Example app
 
-The [`example`](example) folder has an Expo app with seven lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
+The [`example`](example) folder has an Expo app with eight lists. Each list is one `CollectionList`. The app uses the Expo SDK 59 canary with React Native 0.89, because React Native 0.89 is needed for no blank items on iOS.
 
 | Example | What it tests |
 | --- | --- |
@@ -159,6 +194,7 @@ The [`example`](example) folder has an Expo app with seven lists. Each list is o
 | Contacts | 20,000 short rows with a `Switch`, and a sticky header for each letter. Many items fit on the screen, so each frame needs more new items. |
 | Form | 500 text fields: single line, email, number and multiline fields that grow as you type. |
 | Store | Horizontal carousels in list items, large banners and ranked app rows. |
+| Pages | Items 100 to 139 at the start. `onStartReached` adds 20 older items above the screen and `onEndReached` adds 20 newer items, after a delay. A header and a footer show the loading state, **Clear** shows the empty component, and a line shows the viewable items. |
 | Scroll events | A Reanimated `useAnimatedScrollHandler` moves a header and a progress bar, and a log shows each scroll event. A button changes to the JavaScript event props. |
 
 ```sh
@@ -169,7 +205,7 @@ npx expo run:ios       # or: npx expo run:ios --configuration Release
 npx expo run:android   # or: npx expo run:android --variant release
 ```
 
-The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form`, `store` or `scroll`).
+The app opens a list of the examples. A link such as `expo.modules.collectionlist.example://photos` opens one example directly (`chat`, `feed`, `photos`, `contacts`, `form`, `store`, `pages` or `scroll`).
 
 ## Tests
 
@@ -179,6 +215,7 @@ The example app has end-to-end tests in [`example/e2e`](example/e2e). They use t
 | --- | --- |
 | `chat.e2e.ts` | Chat opens with the newest message at the bottom of the list. The bubbles have a height and do not overlap, at open, after scrolls to older messages, and after a jump to the top and back to the end. Fewer than 100 items are mounted after the open. |
 | `contacts.e2e.ts` | The "A" header stays pinned at the top of the list while the list scrolls. After **End**, "Z" is pinned. After **Top**, "A" shows again with its full height. Fewer than 100 items are mounted after the open. |
+| `pages.e2e.ts` | When older items load above the screen, an item on the screen stays at the same position. Scrolling up loads the next older page. Scrolling down loads newer pages until the last item and the "No newer items" footer. The first and last viewable items in the text are on the screen. **Clear** shows the empty component with the header and the footer. |
 | `examples.e2e.ts` | Each example opens, scrolls and goes back to the home screen. |
 | `android-perf.e2e.ts` | Android only. With adb, after Chat or Contacts opens: the app has fewer than 1,000 views (each RecyclerView item is a view), and the idle list draws no more than 2 frames in 2 seconds. |
 
@@ -240,6 +277,7 @@ Measure your own items on a real device.
   - When a focused field scrolls far away, its item unmounts and the keyboard closes. The field does not get `onBlur`.
 - **Scroll events:** the list does not send `onScrollToTop`, and it does not support `RefreshControl` or components that need a real `ScrollView` (for example, `KeyboardAwareScrollView`). On Android, the content offset and content size use the estimated height for items that are not rendered.
 - **Sticky headers:** `StickyHeaderComponent` and `invertStickyHeaders` are not supported. A sticky item that changes height while it is pinned is not tested.
+- **Pagination:** only items added at the start of `data` keep their position. Items inserted in the middle, or removed above the screen, can move the content.
 - **Not tested yet:** horizontal lists, sections, nested scroll views, inverted lists, and `TextInput` on Android. These are not supported.
 - **`Animated.event` with `useNativeDriver`** is not tested yet.
 

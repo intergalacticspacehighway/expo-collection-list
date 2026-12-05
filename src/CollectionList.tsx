@@ -4,12 +4,14 @@ import {
   memo,
   startTransition,
   useCallback,
+  useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { FlatList, Platform, StyleSheet } from 'react-native';
+import { FlatList, Platform, StyleSheet, View } from 'react-native';
 import type {
   HostInstance,
   NativeScrollEvent,
@@ -36,6 +38,37 @@ export type CollectionListMethods = {
 /** A scroll event, with the same payload as a React Native `ScrollView` event. */
 export type CollectionListScrollEvent = NativeSyntheticEvent<NativeScrollEvent>;
 
+/** A header, footer or empty component: a component or an element, as in a `FlatList`. */
+export type CollectionListComponent = React.ComponentType<any> | React.ReactElement | null;
+
+/**
+ * When an item is viewable, as in a `FlatList`. Give one of the two thresholds. Without a threshold,
+ * an item is viewable when any part of it is on the screen.
+ */
+export type CollectionListViewabilityConfig = {
+  /** Percent of the item that must be visible. A fully visible item is always viewable. */
+  itemVisiblePercentThreshold?: number;
+  /** Percent of the list's visible area that the item must cover. A fully visible item is always viewable. */
+  viewAreaCoveragePercentThreshold?: number;
+  /** Time in milliseconds that the items must stay viewable before the callback. Default: 0. */
+  minimumViewTime?: number;
+};
+
+/** An item in `onViewableItemsChanged`, as the `ViewToken` of a `FlatList`. */
+export type CollectionListViewToken<T> = {
+  item: T;
+  key: string;
+  index: number;
+  isViewable: boolean;
+};
+
+export type CollectionListViewableItemsChangedInfo<T> = {
+  /** The items that are viewable now, in order. */
+  viewableItems: CollectionListViewToken<T>[];
+  /** The items that became viewable (`isViewable: true`) or stopped being viewable (`isViewable: false`). */
+  changed: CollectionListViewToken<T>[];
+};
+
 export type CollectionListProps<T> = {
   /** The items to render. */
   data: readonly T[];
@@ -61,6 +94,34 @@ export type CollectionListProps<T> = {
    * a `ScrollView`. The next sticky item pushes the current one up.
    */
   stickyHeaderIndices?: readonly number[];
+  /** Rendered at the top of the list, above the first item. */
+  ListHeaderComponent?: CollectionListComponent;
+  ListHeaderComponentStyle?: StyleProp<ViewStyle>;
+  /** Rendered at the bottom of the list, below the last item. */
+  ListFooterComponent?: CollectionListComponent;
+  ListFooterComponentStyle?: StyleProp<ViewStyle>;
+  /** Rendered in place of the items when `data` is empty. The header and the footer still show. */
+  ListEmptyComponent?: CollectionListComponent;
+  /**
+   * Called once when the end of the list comes within `onEndReachedThreshold`, as in a `FlatList`.
+   * It is called again when the item count changes while the end is still near, or when the list
+   * scrolls away from the end and back. It is not called when `data` is empty.
+   */
+  onEndReached?: (info: { distanceFromEnd: number }) => void;
+  /** Distance from the end, in visible lengths of the list, at which `onEndReached` is called. Default: 2. */
+  onEndReachedThreshold?: number;
+  /**
+   * Called once when the start of the list comes within `onStartReachedThreshold`, as in a
+   * `FlatList`. Use it to load older items. When items are added at the start of `data`, the items
+   * on the screen keep their position.
+   */
+  onStartReached?: (info: { distanceFromStart: number }) => void;
+  /** Distance from the start, in visible lengths of the list, at which `onStartReached` is called. Default: 2. */
+  onStartReachedThreshold?: number;
+  /** Called when the viewable items change, as in a `FlatList`. */
+  onViewableItemsChanged?: (info: CollectionListViewableItemsChangedInfo<T>) => void;
+  /** When an item is viewable. Read when the list mounts. */
+  viewabilityConfig?: CollectionListViewabilityConfig;
   /** Called for each scroll, at most once in each `scrollEventThrottle` milliseconds. */
   onScroll?: (event: CollectionListScrollEvent) => void;
   /** Called when the user starts to drag the list. */
@@ -94,6 +155,9 @@ type RenderRangeChangeEvent = {
   nativeEvent: { first: number; last: number; sync: boolean };
 };
 
+type EdgeReachedEvent = { nativeEvent: { distance: number } };
+type ViewableRangeChangeEvent = { nativeEvent: { first: number; last: number } };
+
 type NativeListProps = ViewProps &
   ScrollEventProps & {
     itemCount: number;
@@ -102,7 +166,16 @@ type NativeListProps = ViewProps &
     initialScrollIndex?: number;
     showsVerticalScrollIndicator?: boolean;
     stickyHeaderIndices?: readonly number[];
+    // [id, index, count]: `count` items were inserted at `index`. The id changes for each insert.
+    itemsInserted?: readonly number[];
+    onEndReachedThreshold?: number;
+    onStartReachedThreshold?: number;
+    viewabilityThreshold?: number;
+    viewabilityAreaMode?: boolean;
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
+    onEndReached?: (event: EdgeReachedEvent) => void;
+    onStartReached?: (event: EdgeReachedEvent) => void;
+    onViewableRangeChange?: (event: ViewableRangeChangeEvent) => void;
     ref?: React.Ref<NativeListMethods>;
   };
 
@@ -186,7 +259,9 @@ function defaultKeyExtractor(item: unknown, index: number): string {
 
 type ItemProps = {
   item: unknown;
+  // The index in `data`, and the index of the native cell (after the header).
   index: number;
+  cellIndex: number;
   renderItem: (info: CollectionListRenderItemInfo<any>) => React.ReactNode;
 };
 
@@ -194,15 +269,98 @@ type ItemProps = {
 const CollectionListItem = memo(function CollectionListItem({
   item,
   index,
+  cellIndex,
   renderItem,
 }: ItemProps) {
   const Cell = NativeCell!;
   return (
-    <Cell index={index} style={styles.cell}>
+    <Cell index={cellIndex} style={styles.cell}>
       {renderItem({ item, index })}
     </Cell>
   );
 });
+
+function renderComponent(component: CollectionListComponent | undefined): React.ReactNode {
+  if (component == null) {
+    return null;
+  }
+  if (React.isValidElement(component)) {
+    return component;
+  }
+  const Component = component as React.ComponentType<any>;
+  return <Component />;
+}
+
+type ExtraProps = {
+  cellIndex: number;
+  component: CollectionListComponent | undefined;
+  style?: StyleProp<ViewStyle>;
+};
+
+// The header, the footer or the empty component, in its own native cell.
+const CollectionListExtra = memo(function CollectionListExtra({
+  cellIndex,
+  component,
+  style,
+}: ExtraProps) {
+  const Cell = NativeCell!;
+  const content = renderComponent(component);
+  return (
+    <Cell index={cellIndex} style={styles.cell}>
+      {style != null ? <View style={style}>{content}</View> : content}
+    </Cell>
+  );
+});
+
+/**
+ * The native cells: the header (if any) at index 0, then the items, or the empty component when
+ * `data` is empty, then the footer (if any).
+ */
+type CellLayout = {
+  header: number;
+  empty: boolean;
+  dataCount: number;
+  footerIndex: number;
+  count: number;
+};
+
+function cellLayout(
+  dataCount: number,
+  hasHeader: boolean,
+  hasFooter: boolean,
+  hasEmpty: boolean
+): CellLayout {
+  const header = hasHeader ? 1 : 0;
+  const empty = dataCount === 0 && hasEmpty;
+  const body = empty ? 1 : dataCount;
+  const footerIndex = hasFooter ? header + body : -1;
+  return { header, empty, dataCount, footerIndex, count: header + body + (hasFooter ? 1 : 0) };
+}
+
+/**
+ * Returns the number of items added at the start of `next`, or 0. The first item of `prev` must be
+ * at that index in `next`, with the same key.
+ */
+function countPrepended<T>(
+  prev: readonly T[],
+  next: readonly T[],
+  getKey: (item: T, index: number) => string
+): number {
+  if (prev.length === 0 || next.length <= prev.length) {
+    return 0;
+  }
+  const firstKey = getKey(prev[0], 0);
+  const maxCount = next.length - prev.length;
+  for (let count = 1; count <= maxCount; count++) {
+    if (getKey(next[count], count) === firstKey) {
+      return count;
+    }
+  }
+  return 0;
+}
+
+const NO_INSERT: readonly number[] = [0, 0, 0];
+const DEFAULT_EDGE_THRESHOLD = 2;
 
 /**
  * A vertical list backed by `UICollectionView` on iOS and `RecyclerView` on Android.
@@ -219,39 +377,82 @@ const CollectionListItem = memo(function CollectionListItem({
  *
  * On web, this renders a `FlatList`.
  */
-export default function CollectionList<T>({
-  data,
-  renderItem,
-  keyExtractor,
-  estimatedItemSize = 50,
-  initialNumToRender = 10,
-  initialScrollIndex,
-  prerenderRatio,
-  showsVerticalScrollIndicator,
-  stickyHeaderIndices,
-  onScroll,
-  onScrollBeginDrag,
-  onScrollEndDrag,
-  onMomentumScrollBegin,
-  onMomentumScrollEnd,
-  scrollEventThrottle,
-  style,
-  testID,
-  ref,
-}: CollectionListProps<T>) {
+export default function CollectionList<T>(props: CollectionListProps<T>) {
+  const {
+    data,
+    renderItem,
+    keyExtractor,
+    estimatedItemSize = 50,
+    initialNumToRender = 10,
+    initialScrollIndex,
+    prerenderRatio,
+    showsVerticalScrollIndicator,
+    stickyHeaderIndices,
+    ListHeaderComponent,
+    ListHeaderComponentStyle,
+    ListFooterComponent,
+    ListFooterComponentStyle,
+    ListEmptyComponent,
+    onEndReached,
+    onEndReachedThreshold,
+    onStartReached,
+    onStartReachedThreshold,
+    onViewableItemsChanged,
+    viewabilityConfig,
+    onScroll,
+    onScrollBeginDrag,
+    onScrollEndDrag,
+    onMomentumScrollBegin,
+    onMomentumScrollEnd,
+    scrollEventThrottle,
+    style,
+    testID,
+    ref,
+  } = props;
   const nativeRef = useRef<NativeListMethods>(null);
   const flatListRef = useRef<FlatList<T>>(null);
+  const getKey: (item: T, index: number) => string = keyExtractor ?? defaultKeyExtractor;
+
+  const layout = cellLayout(
+    data.length,
+    ListHeaderComponent != null,
+    ListFooterComponent != null,
+    ListEmptyComponent != null
+  );
+  const layoutRef = useRef(layout);
 
   const [range, setRange] = useState<RenderRange>(() =>
-    initialRange(data.length, initialNumToRender, initialScrollIndex)
+    initialRange(
+      layout.count,
+      initialNumToRender,
+      initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
+    )
   );
+
+  // When items are added at the start of `data`, native moves its heights and keeps the items on
+  // the screen in place, and the rendered range moves with the items. This is the React pattern
+  // for state that depends on the previous render.
+  const [tracked, setTracked] = useState({ data, insert: NO_INSERT });
+  let insert = tracked.insert;
+  if (tracked.data !== data) {
+    const count = countPrepended(tracked.data, data, getKey);
+    if (count > 0) {
+      const at = layout.header;
+      insert = [tracked.insert[0] + 1, at, count];
+      setRange((prev) => ({
+        first: prev.first >= at ? prev.first + count : prev.first,
+        last: prev.last >= at ? prev.last + count : prev.last,
+      }));
+    }
+    setTracked({ data, insert });
+  }
 
   useImperativeHandle(ref, () => {
     const getScrollableNode = () => nativeRef.current?.getNativeRef() ?? null;
     const methods: CollectionListMethods = {
       scrollToIndex: ({ index, animated }) => {
         if (nativeRef.current != null) {
-          nativeRef.current.scrollToIndex(index, animated ?? true);
+          nativeRef.current.scrollToIndex(index + layoutRef.current.header, animated ?? true);
         } else {
           flatListRef.current?.scrollToIndex({ index, animated });
         }
@@ -273,6 +474,16 @@ export default function CollectionList<T>({
         : [...new Set(stickyHeaderIndices)].sort((a, b) => a - b),
     [stickyHeaderIndices]
   );
+  // The sticky indices of the native cells.
+  const cellStickyIndices = useMemo(() => {
+    if (sortedStickyIndices == null || layout.empty) {
+      return undefined;
+    }
+    const indices = sortedStickyIndices
+      .filter((index) => index >= 0 && index < layout.dataCount)
+      .map((index) => index + layout.header);
+    return indices.length > 0 ? indices : undefined;
+  }, [sortedStickyIndices, layout.empty, layout.dataCount, layout.header]);
 
   const scrollEventProps: ScrollEventProps = {
     onScroll,
@@ -282,6 +493,13 @@ export default function CollectionList<T>({
     onMomentumScrollEnd,
     scrollEventThrottle,
   };
+
+  // The latest props and cell layout, for the event handlers and the ref methods.
+  const latest = useRef(props);
+  useLayoutEffect(() => {
+    latest.current = props;
+    layoutRef.current = layout;
+  });
 
   const handleRenderRangeChange = useCallback((event: RenderRangeChangeEvent) => {
     const { first, last, sync } = event.nativeEvent;
@@ -296,64 +514,221 @@ export default function CollectionList<T>({
     }
   }, []);
 
+  const handleEndReached = useCallback((event: EdgeReachedEvent) => {
+    if (latest.current.data.length > 0) {
+      latest.current.onEndReached?.({ distanceFromEnd: event.nativeEvent.distance });
+    }
+  }, []);
+
+  const handleStartReached = useCallback((event: EdgeReachedEvent) => {
+    if (latest.current.data.length > 0) {
+      latest.current.onStartReached?.({ distanceFromStart: event.nativeEvent.distance });
+    }
+  }, []);
+
+  // Viewable items. Native sends the range of viewable cells.
+  const viewability = useRef<{
+    range: RenderRange | null;
+    timer: ReturnType<typeof setTimeout> | null;
+    tokens: Map<string, CollectionListViewToken<T>>;
+  }>({ range: null, timer: null, tokens: new Map() });
+
+  const commitViewableItems = useCallback(() => {
+    const state = viewability.current;
+    const {
+      data: items,
+      onViewableItemsChanged: callback,
+      keyExtractor: extractor,
+    } = latest.current;
+    const { header, empty } = layoutRef.current;
+    const keyOf = extractor ?? defaultKeyExtractor;
+    const next = new Map<string, CollectionListViewToken<T>>();
+    if (state.range != null && !empty) {
+      const first = Math.max(state.range.first - header, 0);
+      const last = Math.min(state.range.last - header, items.length - 1);
+      for (let index = first; index <= last; index++) {
+        const item = items[index];
+        const key = keyOf(item, index);
+        next.set(key, { item, key, index, isViewable: true });
+      }
+    }
+    const changed: CollectionListViewToken<T>[] = [];
+    for (const [key, token] of state.tokens) {
+      if (!next.has(key)) {
+        changed.push({ ...token, isViewable: false });
+      }
+    }
+    for (const [key, token] of next) {
+      const previous = state.tokens.get(key);
+      if (previous == null || previous.index !== token.index || previous.item !== token.item) {
+        changed.push(token);
+      }
+    }
+    state.tokens = next;
+    if (changed.length > 0) {
+      callback?.({ viewableItems: [...next.values()], changed });
+    }
+  }, []);
+
+  const scheduleViewableItems = useCallback(() => {
+    const state = viewability.current;
+    if (state.timer != null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    const delay = latest.current.viewabilityConfig?.minimumViewTime ?? 0;
+    if (delay > 0) {
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        commitViewableItems();
+      }, delay);
+    } else {
+      commitViewableItems();
+    }
+  }, [commitViewableItems]);
+
+  const handleViewableRangeChange = useCallback(
+    (event: ViewableRangeChangeEvent) => {
+      const { first, last } = event.nativeEvent;
+      viewability.current.range = first >= 0 && last >= first ? { first, last } : null;
+      scheduleViewableItems();
+    },
+    [scheduleViewableItems]
+  );
+
+  // The same cells can show other items after a data change.
+  useEffect(() => {
+    if (onViewableItemsChanged != null && viewability.current.range != null) {
+      scheduleViewableItems();
+    }
+  }, [data, onViewableItemsChanged != null, scheduleViewableItems]);
+
+  useEffect(() => {
+    const state = viewability.current;
+    return () => {
+      if (state.timer != null) {
+        clearTimeout(state.timer);
+      }
+    };
+  }, []);
+
   if (NativeList == null) {
     return (
       <FlatList
         {...scrollEventProps}
+        ListEmptyComponent={ListEmptyComponent ?? undefined}
+        ListFooterComponent={ListFooterComponent ?? undefined}
+        ListFooterComponentStyle={ListFooterComponentStyle}
+        ListHeaderComponent={ListHeaderComponent ?? undefined}
+        ListHeaderComponentStyle={ListHeaderComponentStyle}
         data={data}
         initialNumToRender={initialNumToRender}
-        keyExtractor={keyExtractor ?? defaultKeyExtractor}
+        keyExtractor={getKey}
+        onEndReached={onEndReached}
+        onEndReachedThreshold={onEndReachedThreshold}
+        onStartReached={onStartReached}
+        onStartReachedThreshold={onStartReachedThreshold}
+        onViewableItemsChanged={onViewableItemsChanged as any}
         ref={flatListRef}
         renderItem={(info) => renderItem({ item: info.item, index: info.index })}
         showsVerticalScrollIndicator={showsVerticalScrollIndicator}
         stickyHeaderIndices={sortedStickyIndices}
         style={style}
         testID={testID}
+        viewabilityConfig={viewabilityConfig}
       />
     );
   }
 
-  const itemCount = data.length;
+  const itemCount = layout.count;
   const first = Math.min(range.first, itemCount);
   const last = Math.min(range.last, itemCount - 1);
-  const getKey = keyExtractor ?? defaultKeyExtractor;
 
-  const items: React.ReactNode[] = [];
-  const pushItem = (index: number) => {
-    const item = data[index];
-    items.push(
-      <CollectionListItem
-        index={index}
-        item={item}
-        key={getKey(item, index)}
-        renderItem={renderItem}
-      />
-    );
+  const cells: React.ReactNode[] = [];
+  const pushCell = (cellIndex: number) => {
+    if (cellIndex < layout.header) {
+      cells.push(
+        <CollectionListExtra
+          cellIndex={cellIndex}
+          component={ListHeaderComponent}
+          key="__collection_list_header__"
+          style={ListHeaderComponentStyle}
+        />
+      );
+    } else if (cellIndex === layout.footerIndex) {
+      cells.push(
+        <CollectionListExtra
+          cellIndex={cellIndex}
+          component={ListFooterComponent}
+          key="__collection_list_footer__"
+          style={ListFooterComponentStyle}
+        />
+      );
+    } else if (layout.empty) {
+      cells.push(
+        <CollectionListExtra
+          cellIndex={cellIndex}
+          component={ListEmptyComponent}
+          key="__collection_list_empty__"
+        />
+      );
+    } else {
+      const index = cellIndex - layout.header;
+      const item = data[index];
+      cells.push(
+        <CollectionListItem
+          cellIndex={cellIndex}
+          index={index}
+          item={item}
+          key={getKey(item, index)}
+          renderItem={renderItem}
+        />
+      );
+    }
   };
   // The sticky item above the rendered range can be pinned to the top of the list, so it is also
   // rendered. Native ignores it when it decides which items to request.
-  const stickyAbove = sortedStickyIndices != null ? largestBelow(sortedStickyIndices, first) : -1;
+  const stickyAbove = cellStickyIndices != null ? largestBelow(cellStickyIndices, first) : -1;
   if (stickyAbove >= 0 && stickyAbove < itemCount) {
-    pushItem(stickyAbove);
+    pushCell(stickyAbove);
   }
-  for (let index = first; index <= last; index++) {
-    pushItem(index);
+  for (let cellIndex = first; cellIndex <= last; cellIndex++) {
+    pushCell(cellIndex);
   }
+
+  const viewabilityPercent =
+    viewabilityConfig?.viewAreaCoveragePercentThreshold ??
+    viewabilityConfig?.itemVisiblePercentThreshold ??
+    0;
 
   return (
     <NativeList
       {...scrollEventProps}
       estimatedItemSize={estimatedItemSize}
-      initialScrollIndex={initialScrollIndex}
+      initialScrollIndex={
+        initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
+      }
       itemCount={itemCount}
+      itemsInserted={insert}
+      onEndReached={onEndReached != null ? handleEndReached : undefined}
+      onEndReachedThreshold={
+        onEndReached != null ? (onEndReachedThreshold ?? DEFAULT_EDGE_THRESHOLD) : -1
+      }
       onRenderRangeChange={handleRenderRangeChange}
+      onStartReached={onStartReached != null ? handleStartReached : undefined}
+      onStartReachedThreshold={
+        onStartReached != null ? (onStartReachedThreshold ?? DEFAULT_EDGE_THRESHOLD) : -1
+      }
+      onViewableRangeChange={onViewableItemsChanged != null ? handleViewableRangeChange : undefined}
       prerenderRatio={prerenderRatio}
       ref={nativeRef}
       showsVerticalScrollIndicator={showsVerticalScrollIndicator}
-      stickyHeaderIndices={sortedStickyIndices}
+      stickyHeaderIndices={cellStickyIndices}
       style={style}
-      testID={testID}>
-      {items}
+      testID={testID}
+      viewabilityAreaMode={viewabilityConfig?.viewAreaCoveragePercentThreshold != null}
+      viewabilityThreshold={onViewableItemsChanged != null ? viewabilityPercent / 100 : -1}>
+      {cells}
     </NativeList>
   );
 }
