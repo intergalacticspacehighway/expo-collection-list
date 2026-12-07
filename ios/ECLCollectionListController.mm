@@ -457,6 +457,10 @@ struct PublishedOrigin {
   NSMutableSet<ECLCell *> *_resizedCells;
   BOOL _needsReloadData;
   BOOL _needsRemapCells;
+  // Mounted cells changed indices (for example, when a cell shows another
+  // item), and the map from indices to cells is old until the layout update
+  // maps them again.
+  BOOL _cellIndicesChanged;
   BOOL _needsLayoutUpdate;
   CGFloat _lastWidth;
 
@@ -581,6 +585,7 @@ struct PublishedOrigin {
   [_resizedCells removeAllObjects];
   _needsReloadData = NO;
   _needsRemapCells = NO;
+  _cellIndicesChanged = NO;
   _needsLayoutUpdate = NO;
   _lastWidth = 0;
   _lastSyncRequest = kEmptyRange;
@@ -752,9 +757,11 @@ struct PublishedOrigin {
 - (void)cellDidChangeIndex:(ECLCell *)cell
 {
   // Indices can move in any order within a transaction (for example, when an
-  // item is inserted above the others). Map them again in the layout update.
+  // item is inserted above the others, or when a cell shows another item).
+  // Map them again in the layout update. The collection view does not reload:
+  // the visible cells host their new item views.
   _needsRemapCells = YES;
-  _needsReloadData = YES;
+  _cellIndicesChanged = YES;
   [self _cellsDidChange];
 }
 
@@ -785,9 +792,20 @@ struct PublishedOrigin {
     return;
   }
   _needsRemapCells = NO;
+  _cellIndicesChanged = NO;
   _cellsByIndex.clear();
   for (ECLCell *cell in _mountedCells) {
     [self _mapCell:cell];
+  }
+  if (_needsReloadData) {
+    return;
+  }
+  // A visible cell can host an item view that now belongs to another index,
+  // or to no index.
+  for (NSIndexPath *indexPath in _collectionView.indexPathsForVisibleItems) {
+    auto hostCell = (ECLCollectionListHostCell *)[_collectionView cellForItemAtIndexPath:indexPath];
+    auto it = _cellsByIndex.find(indexPath.item);
+    [hostCell hostItemView:it != _cellsByIndex.end() ? it->second : nil];
   }
 }
 
@@ -1298,6 +1316,12 @@ struct PublishedOrigin {
     return;
   }
 
+  if (_cellIndicesChanged) {
+    // With an old map, the mounted items look fewer than they are, and the
+    // request would repeat the one that the cells just fulfilled. The layout
+    // update, before this frame draws, requests the items.
+    return;
+  }
   CGFloat prerenderDistance = height * _prerenderRatio;
   CGFloat above = prerenderDistance;
   CGFloat below = prerenderDistance;

@@ -395,6 +395,10 @@ function countPrepended<T>(
     return 0;
   }
   const firstKey = getKey(prev[0], 0);
+  // Items added at the end only: the first item did not move.
+  if (getKey(next[0], 0) === firstKey) {
+    return 0;
+  }
   const maxCount = next.length - prev.length;
   for (let count = 1; count <= maxCount; count++) {
     if (getKey(next[count], count) === firstKey) {

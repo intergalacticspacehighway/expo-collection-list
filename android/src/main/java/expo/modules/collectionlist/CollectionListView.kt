@@ -75,6 +75,9 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private var originX = 0f
   private var originY = 0f
   private var needsRemapCells = false
+  // True when mounted cells changed indices (for example, when a cell shows another item) and the
+  // map from indices to cells is old. The next update maps them again, before the frame draws.
+  private var cellIndicesChanged = false
   private var needsReloadData = false
   private var needsLayout = false
 
@@ -149,6 +152,12 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // True while `applyUpdates` runs. It lays out the RecyclerView itself, so the layout requests that
   // it causes must not schedule another update.
   private var isApplyingUpdates = false
+  // True when the positions of the cells can have changed since they were last given to React
+  // Native: after a scroll, a layout pass in the window, or a change to the cells.
+  private var originsDirty = true
+
+  // Any layout pass in the window can move cells (for example, when an item changes height).
+  private val globalLayoutListener = ViewTreeObserver.OnGlobalLayoutListener { originsDirty = true }
 
   // Applies updates in the frame that requested them, before it draws.
   private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
@@ -159,7 +168,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       applyUpdates()
       passes++
     }
-    publishCellOrigins()
+    if (originsDirty) {
+      originsDirty = false
+      publishCellOrigins()
+    }
     true
   }
 
@@ -174,6 +186,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     recyclerView.addOnScrollListener(
       object : RecyclerView.OnScrollListener() {
         override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+          originsDirty = true
           if (dy != 0) {
             lastScrollDy = dy
             updateScrollVelocity(dy)
@@ -360,6 +373,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   fun addCell(cell: CollectionListCellView, index: Int) {
     reactChildren.add(min(index, reactChildren.size), cell)
     cell.list = this
+    originsDirty = true
     mapCell(cell)
     cellsDidChange()
   }
@@ -370,6 +384,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   fun removeCell(cell: CollectionListCellView) {
     unpublishOrigin(cell)
+    originsDirty = true
     reactChildren.remove(cell)
     if (cellsByIndex[cell.itemIndex] === cell) {
       cellsByIndex.remove(cell.itemIndex)
@@ -382,9 +397,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   internal fun cellDidChangeIndex(cell: CollectionListCellView) {
     // Indices can move in any order within a transaction (for example, when an item is inserted
-    // above the others). They are mapped again in the next update.
+    // above the others, or when a cell shows another item). They are mapped again in the next
+    // update. The RecyclerView does not reload: its items host their new cells.
     needsRemapCells = true
-    needsReloadData = true
+    cellIndicesChanged = true
     cellsDidChange()
   }
 
@@ -517,11 +533,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     viewTreeObserver.addOnPreDrawListener(preDrawListener)
+    viewTreeObserver.addOnGlobalLayoutListener(globalLayoutListener)
+    originsDirty = true
     scheduleUpdate()
   }
 
   override fun onDetachedFromWindow() {
     viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+    viewTreeObserver.removeOnGlobalLayoutListener(globalLayoutListener)
     // The next frame after the list attaches again gives the positions again.
     for (published in publishedOrigins.values) {
       originRegistry.clearContentOrigin(published.tag)
@@ -669,6 +688,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     if (!hasPendingUpdates()) {
       return
     }
+    originsDirty = true
     needsLayout = false
     isApplyingUpdates = true
     try {
@@ -697,6 +717,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val changedIndices = HashSet<Int>()
     if (needsRemapCells) {
       needsRemapCells = false
+      cellIndicesChanged = false
       cellsByIndex.clear()
       for (cell in reactChildren) {
         val index = cell.itemIndex
@@ -706,6 +727,19 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
         mapCell(cell)
       }
       resizedCells.clear()
+      if (!needsReloadData) {
+        // An item can host a cell that now belongs to another index, or to no index.
+        for (childIndex in 0 until recyclerView.childCount) {
+          val container = recyclerView.getChildAt(childIndex) as? ItemContainer ?: continue
+          val position = recyclerView.getChildAdapterPosition(container)
+          if (position != RecyclerView.NO_POSITION) {
+            container.host(cellForContainer(container, position))
+          }
+        }
+        layoutManager.stickyContainer?.let { sticky ->
+          sticky.host(cellForContainer(sticky, layoutManager.pinnedIndex))
+        }
+      }
     } else {
       for (cell in resizedCells) {
         val index = cell.itemIndex
@@ -898,6 +932,11 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       return
     }
 
+    if (cellIndicesChanged) {
+      // With an old map, the mounted items look fewer than they are, and the request would repeat
+      // the one that the cells just fulfilled. The next update requests the items.
+      return
+    }
     val distance = recyclerView.height * prerenderRatio
     val velocity = currentScrollVelocity()
     var above = distance
