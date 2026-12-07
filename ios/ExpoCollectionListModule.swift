@@ -16,7 +16,8 @@ public class ExpoCollectionListModule: Module {
         "onMomentumScrollEnd",
         "onEndReached",
         "onStartReached",
-        "onViewableRangeChange"
+        "onViewableRangeChange",
+        "onListLoad"
       )
 
       Prop("itemCount") { (view: CollectionListView, itemCount: Int) in
@@ -75,6 +76,45 @@ public class ExpoCollectionListModule: Module {
         view.controller.setItemsInserted(id: insert[0], index: insert[1], count: insert[2])
       }
 
+      Prop("initialScrollOffset") { (view: CollectionListView, offset: Double?) in
+        view.controller.setInitialScrollOffset(offset.map { CGFloat($0) } ?? .nan)
+      }
+
+      // [top, bottom]
+      Prop("contentInset") { (view: CollectionListView, inset: [Double]?) in
+        view.controller.setContentInset(Self.edgeInsets(inset))
+      }
+
+      // [top, bottom]
+      Prop("scrollIndicatorInsets") { (view: CollectionListView, inset: [Double]?) in
+        view.controller.setScrollIndicatorInsets(Self.edgeInsets(inset))
+      }
+
+      Prop("automaticallyAdjustsScrollIndicatorInsets") { (view: CollectionListView, adjusts: Bool?) in
+        view.controller.setAutomaticallyAdjustsScrollIndicatorInsets(adjusts ?? true)
+      }
+
+      Prop("contentInsetAdjustmentBehavior") { (view: CollectionListView, behavior: String?) in
+        let value: UIScrollView.ContentInsetAdjustmentBehavior
+        switch behavior {
+        case "automatic": value = .automatic
+        case "scrollableAxes": value = .scrollableAxes
+        case "always": value = .always
+        default: value = .never
+        }
+        view.controller.setContentInsetAdjustmentBehavior(value)
+      }
+
+      Prop("keyboardDismissMode") { (view: CollectionListView, mode: String?) in
+        let value: UIScrollView.KeyboardDismissMode
+        switch mode {
+        case "on-drag": value = .onDrag
+        case "interactive": value = .interactive
+        default: value = .none
+        }
+        view.controller.setKeyboardDismissMode(value)
+      }
+
       Prop("showsVerticalScrollIndicator") { (view: CollectionListView, shows: Bool?) in
         view.controller.setShowsVerticalScrollIndicator(shows ?? true)
       }
@@ -89,6 +129,15 @@ public class ExpoCollectionListModule: Module {
         view.controller.scrollToOffset(CGFloat(offset), animated: animated)
       }
     }
+  }
+}
+
+extension ExpoCollectionListModule {
+  static func edgeInsets(_ inset: [Double]?) -> UIEdgeInsets {
+    guard let inset, inset.count == 2 else {
+      return .zero
+    }
+    return UIEdgeInsets(top: CGFloat(inset[0]), left: 0, bottom: CGFloat(inset[1]), right: 0)
   }
 }
 

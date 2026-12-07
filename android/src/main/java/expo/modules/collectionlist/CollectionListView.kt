@@ -49,6 +49,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private val onEndReached by EventDispatcher<Map<String, Any>>()
   private val onStartReached by EventDispatcher<Map<String, Any>>()
   private val onViewableRangeChange by EventDispatcher<Map<String, Any>>()
+  private val onListLoad by EventDispatcher<Map<String, Any>>()
 
   private val recyclerView: RecyclerView = ListRecyclerView(context)
   private val layoutManager = ListLayoutManager(context)
@@ -112,6 +113,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   private var initialScrollIndex = -1
   private var didApplyInitialScrollIndex = false
+  // The `initialScrollOffset` prop in pixels, or -1.
+  private var initialScrollOffset = -1f
+  // Whether the list sent `onListLoad`: the first items on the screen are mounted.
+  private var didSendLoad = false
 
   // Scroll events, as in a React Native `ScrollView`.
   private var scrollEventThrottle = 0
@@ -271,11 +276,18 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
     didApplyInitialScrollIndex = true
     if (initialScrollIndex < 0) {
+      if (initialScrollOffset >= 0) {
+        scrollToOffsetWithoutAnimation(initialScrollOffset.toLong())
+      }
       return
     }
     val target = min(initialScrollIndex, itemCount - 1)
     setScrollTarget(target, 0f, 0f)
     layoutManager.scrollToPositionWithOffset(target, targetOffset(target))
+  }
+
+  fun setInitialScrollOffset(offset: Float) {
+    initialScrollOffset = if (offset >= 0) PixelUtil.toPixelFromDIP(offset) else -1f
   }
 
   fun setAutoscrollToEndThreshold(threshold: Float) {
@@ -698,6 +710,26 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
     updateRenderRange()
     updateEdgesAndViewability()
+    sendLoadIfReady()
+  }
+
+  /** Sends `onListLoad` once, when the list has its first position and the items on the screen are mounted. */
+  private fun sendLoadIfReady() {
+    if (didSendLoad || !isAttachedToWindow || recyclerView.height <= 0) {
+      return
+    }
+    if (itemCount > 0) {
+      if (!didApplyInitialScrollIndex) {
+        return
+      }
+      val first = layoutManager.findFirstVisibleItemPosition()
+      val last = layoutManager.findLastVisibleItemPosition()
+      if (first == RecyclerView.NO_POSITION || last == RecyclerView.NO_POSITION || !isRangeMounted(first..last)) {
+        return
+      }
+    }
+    didSendLoad = true
+    onListLoad(mapOf())
   }
 
   private fun applyPendingUpdates() {
@@ -1260,6 +1292,11 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       recyclerView.smoothScrollBy(0, (target - contentOffsetY()).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt())
       return
     }
+    scrollToOffsetWithoutAnimation(target)
+  }
+
+  /** Scrolls to `target` pixels from the top of the content, with the estimated heights. */
+  private fun scrollToOffsetWithoutAnimation(target: Long) {
     // The last item whose top is at or above the offset.
     var low = 0
     var high = itemCount - 1
@@ -1306,6 +1343,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     override fun onLayoutCompleted(state: RecyclerView.State?) {
       super.onLayoutCompleted(state)
       updateRenderRange()
+      sendLoadIfReady()
     }
 
     private inline fun <T> withoutSticky(block: () -> T): T {

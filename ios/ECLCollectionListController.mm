@@ -495,6 +495,14 @@ struct PublishedOrigin {
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   NSInteger _initialScrollIndex;
   BOOL _didApplyInitialScrollIndex;
+  // The `initialScrollOffset` prop, or NaN.
+  CGFloat _initialScrollOffset;
+  // Whether the list sent `onLoad`: the first items on the screen are mounted.
+  BOOL _didSendLoad;
+  // The adjusted content inset when the offset was last checked.
+  // See `scrollViewDidChangeAdjustedContentInset:`.
+  CGFloat _lastAdjustedInsetTop;
+  CGFloat _lastAdjustedInsetBottom;
 
   // Scroll events, as in a React Native `ScrollView`.
   NSTimeInterval _scrollEventThrottle;
@@ -562,6 +570,7 @@ struct PublishedOrigin {
     _prerenderRatio = 1;
     _scrollEventsEnabled = YES;
     _initialScrollIndex = -1;
+    _initialScrollOffset = NAN;
     _endThreshold = -1;
     _startThreshold = -1;
     _viewabilityThreshold = -1;
@@ -593,6 +602,7 @@ struct PublishedOrigin {
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
   _didApplyInitialScrollIndex = NO;
+  _didSendLoad = NO;
   _sentEndForItemCount = -1;
   _sentStartForItemCount = -1;
   _lastViewableRange = kEmptyRange;
@@ -725,6 +735,40 @@ struct PublishedOrigin {
   _pendingInsertIndex = index;
   _pendingInsertCount = count;
   [self _setNeedsLayoutUpdate];
+}
+
+- (void)setInitialScrollOffset:(CGFloat)offset
+{
+  _initialScrollOffset = offset;
+}
+
+- (void)setContentInset:(UIEdgeInsets)inset
+{
+  UIEdgeInsets vertical = UIEdgeInsetsMake(inset.top, 0, inset.bottom, 0);
+  if (!UIEdgeInsetsEqualToEdgeInsets(vertical, _collectionView.contentInset)) {
+    // `scrollViewDidChangeAdjustedContentInset:` keeps the list at its start.
+    _collectionView.contentInset = vertical;
+  }
+}
+
+- (void)setScrollIndicatorInsets:(UIEdgeInsets)inset
+{
+  _collectionView.verticalScrollIndicatorInsets = UIEdgeInsetsMake(inset.top, 0, inset.bottom, 0);
+}
+
+- (void)setAutomaticallyAdjustsScrollIndicatorInsets:(BOOL)adjusts
+{
+  _collectionView.automaticallyAdjustsScrollIndicatorInsets = adjusts;
+}
+
+- (void)setContentInsetAdjustmentBehavior:(UIScrollViewContentInsetAdjustmentBehavior)behavior
+{
+  _collectionView.contentInsetAdjustmentBehavior = behavior;
+}
+
+- (void)setKeyboardDismissMode:(UIScrollViewKeyboardDismissMode)mode
+{
+  _collectionView.keyboardDismissMode = mode;
 }
 
 - (void)setShowsVerticalScrollIndicator:(BOOL)showsVerticalScrollIndicator
@@ -992,6 +1036,31 @@ struct PublishedOrigin {
   [self _applyLayoutUpdateIfNeeded];
   [self _updateRenderRange];
   [self _updateEdgesAndViewability];
+  [self _sendLoadIfReady];
+}
+
+/*
+ * Sends `onListLoad` once, when the list has its first position and the items
+ * on the screen are mounted.
+ */
+- (void)_sendLoadIfReady
+{
+  ExpoFabricViewObjC *hostView = _hostView;
+  if (_didSendLoad || (_itemCount > 0 && !_didApplyInitialScrollIndex) || hostView.window == nil ||
+      ![hostView ecl_hasEventEmitter]) {
+    return;
+  }
+  CGRect bounds = _collectionView.bounds;
+  if (bounds.size.height <= 0 || bounds.size.width <= 0) {
+    return;
+  }
+  if (_itemCount > 0 &&
+      ![self _isRangeMounted:[self _rangeOfItemsFromOffset:bounds.origin.y
+                                                   toOffset:bounds.origin.y + bounds.size.height]]) {
+    return;
+  }
+  _didSendLoad = YES;
+  [hostView dispatchEvent:@"onListLoad" payload:@{}];
 }
 
 /*
@@ -1006,6 +1075,10 @@ struct PublishedOrigin {
   }
   _didApplyInitialScrollIndex = YES;
   if (_initialScrollIndex < 0) {
+    if (!std::isnan(_initialScrollOffset)) {
+      _collectionView.contentOffset = CGPointMake(
+          0, std::clamp<CGFloat>(_initialScrollOffset, [self _minContentOffset], [self _maxContentOffset]));
+    }
     return;
   }
   [self _setScrollTarget:std::min(_initialScrollIndex, _itemCount - 1) viewPosition:0 viewOffset:0];
@@ -1122,7 +1195,8 @@ struct PublishedOrigin {
   // The user is at the end, and does not touch or fling the list.
   BOOL wasAtEnd = _autoscrollToEndThreshold >= 0 && oldItemCount > 0 && _didApplyInitialScrollIndex &&
       viewportHeight > 0 && !_collectionView.isTracking && !_collectionView.isDecelerating &&
-      oldContentHeight - (offsetY + viewportHeight) <= _autoscrollToEndThreshold;
+      oldContentHeight + _collectionView.adjustedContentInset.bottom - (offsetY + viewportHeight) <=
+          _autoscrollToEndThreshold;
   NSInteger anchorIndex = -1;
   CGFloat anchorTop = 0;
   if ((offsetY > 0 || insertCount > 0) && oldItemCount > 0 && _itemCount > 0) {
@@ -1202,12 +1276,27 @@ struct PublishedOrigin {
  */
 - (CGFloat)_contentOffsetForItemAtIndex:(NSInteger)index
 {
-  CGFloat height = _collectionView.bounds.size.height;
-  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - height);
+  // The visible rect is the area inside the adjusted content inset.
+  UIEdgeInsets inset = _collectionView.adjustedContentInset;
+  CGFloat height = _collectionView.bounds.size.height - inset.top - inset.bottom;
   CGFloat top = [self layoutTopOfItemAtIndex:index];
   CGFloat itemHeight = [self layoutTopOfItemAtIndex:index + 1] - top;
-  CGFloat offset = top - _targetViewPosition * (height - itemHeight) - _targetViewOffset;
-  return std::clamp<CGFloat>(offset, 0, maxOffset);
+  CGFloat offset = top - inset.top - _targetViewPosition * (height - itemHeight) - _targetViewOffset;
+  return std::clamp<CGFloat>(offset, [self _minContentOffset], [self _maxContentOffset]);
+}
+
+// The content offset at the start of the content, with the adjusted inset.
+- (CGFloat)_minContentOffset
+{
+  return -_collectionView.adjustedContentInset.top;
+}
+
+// The content offset at the end of the content, with the adjusted inset.
+- (CGFloat)_maxContentOffset
+{
+  UIEdgeInsets inset = _collectionView.adjustedContentInset;
+  return std::max<CGFloat>(
+      -inset.top, [self layoutContentHeight] + inset.bottom - _collectionView.bounds.size.height);
 }
 
 #pragma mark - Render range
@@ -1421,7 +1510,7 @@ struct PublishedOrigin {
   CGFloat contentHeight = [self layoutContentHeight];
 
   if (_endThreshold >= 0) {
-    CGFloat distance = contentHeight - (offset + height);
+    CGFloat distance = contentHeight + _collectionView.adjustedContentInset.bottom - (offset + height);
     if (distance <= _endThreshold * height) {
       if (_sentEndForItemCount != _itemCount) {
         _sentEndForItemCount = _itemCount;
@@ -1433,7 +1522,7 @@ struct PublishedOrigin {
   }
 
   if (_startThreshold >= 0) {
-    CGFloat distance = offset;
+    CGFloat distance = offset + _collectionView.adjustedContentInset.top;
     if (distance <= _startThreshold * height) {
       if (_sentStartForItemCount != _itemCount) {
         _sentStartForItemCount = _itemCount;
@@ -1524,6 +1613,38 @@ struct PublishedOrigin {
     _lastScrollEventTime = now;
     [self _dispatchScrollEvent:ECLScrollEventType::Scroll];
   }
+}
+
+/*
+ * When the adjusted content inset changes (the `contentInset` prop, or the
+ * automatic insets):
+ * - A scroll target stays at its position.
+ * - With `autoscrollToEndThreshold`, a list at its end stays at its end (for
+ *   example, a chat when the keyboard opens).
+ * - Otherwise, a list at its start stays at its start.
+ */
+- (void)scrollViewDidChangeAdjustedContentInset:(UIScrollView *)scrollView
+{
+  UIEdgeInsets inset = scrollView.adjustedContentInset;
+  CGFloat oldTop = _lastAdjustedInsetTop;
+  CGFloat oldBottom = _lastAdjustedInsetBottom;
+  _lastAdjustedInsetTop = inset.top;
+  _lastAdjustedInsetBottom = inset.bottom;
+  CGFloat offset = scrollView.contentOffset.y;
+  CGFloat height = scrollView.bounds.size.height;
+  CGFloat contentHeight = [self layoutContentHeight];
+  BOOL isUserScrolling = scrollView.isTracking || scrollView.isDecelerating;
+  // The old end, when the content is taller than the area inside the old inset.
+  CGFloat oldMaxOffset = contentHeight + oldBottom - height;
+  if (_scrollTargetIndex >= 0) {
+    scrollView.contentOffset = CGPointMake(0, [self _contentOffsetForItemAtIndex:_scrollTargetIndex]);
+  } else if (
+      _autoscrollToEndThreshold >= 0 && !isUserScrolling && oldMaxOffset > -oldTop && offset >= oldMaxOffset - 0.5) {
+    scrollView.contentOffset = CGPointMake(0, [self _maxContentOffset]);
+  } else if (!isUserScrolling && offset <= -oldTop + 0.5) {
+    scrollView.contentOffset = CGPointMake(0, -inset.top);
+  }
+  [_hostView setNeedsLayout];
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
@@ -1719,7 +1840,7 @@ struct PublishedOrigin {
   // animation to one screen from the target, and animate only that screen.
   if (height > 0 && std::fabs(target - offset) > 2 * height) {
     CGFloat start = target > offset ? target - height : target + height;
-    [_collectionView setContentOffset:CGPointMake(0, std::max<CGFloat>(0, start)) animated:NO];
+    [_collectionView setContentOffset:CGPointMake(0, std::max<CGFloat>([self _minContentOffset], start)) animated:NO];
   }
   [_collectionView setContentOffset:CGPointMake(0, target) animated:YES];
 }
@@ -1728,8 +1849,10 @@ struct PublishedOrigin {
 {
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
-  CGFloat maxOffset = std::max<CGFloat>(0, [self layoutContentHeight] - _collectionView.bounds.size.height);
-  [_collectionView setContentOffset:CGPointMake(0, std::clamp<CGFloat>(offset, 0, maxOffset)) animated:animated];
+  [_collectionView
+      setContentOffset:CGPointMake(
+                           0, std::clamp<CGFloat>(offset, [self _minContentOffset], [self _maxContentOffset]))
+              animated:animated];
 }
 
 @end

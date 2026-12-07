@@ -72,6 +72,19 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setAutoscrollToEndThreshold:(CGFloat)threshold NS_SWIFT_NAME(setAutoscrollToEndThreshold(_:));
 // `count` items were inserted at `index`. The id changes for each insert. The
 // items on the screen keep their position.
+// The content offset of the first layout when there is no initial scroll
+// index, or NaN.
+- (void)setInitialScrollOffset:(CGFloat)offset NS_SWIFT_NAME(setInitialScrollOffset(_:));
+// As in a React Native `ScrollView`. Only the top and bottom of `contentInset`
+// are used. Offsets, `scrollToIndex` and the end and start distances use the
+// adjusted content inset, which also has the automatic insets.
+- (void)setContentInset:(UIEdgeInsets)inset NS_SWIFT_NAME(setContentInset(_:));
+- (void)setScrollIndicatorInsets:(UIEdgeInsets)inset NS_SWIFT_NAME(setScrollIndicatorInsets(_:));
+- (void)setAutomaticallyAdjustsScrollIndicatorInsets:(BOOL)adjusts
+    NS_SWIFT_NAME(setAutomaticallyAdjustsScrollIndicatorInsets(_:));
+- (void)setContentInsetAdjustmentBehavior:(UIScrollViewContentInsetAdjustmentBehavior)behavior
+    NS_SWIFT_NAME(setContentInsetAdjustmentBehavior(_:));
+- (void)setKeyboardDismissMode:(UIScrollViewKeyboardDismissMode)mode NS_SWIFT_NAME(setKeyboardDismissMode(_:));
 - (void)setItemsInsertedWithId:(NSInteger)insertId
                        atIndex:(NSInteger)index
                          count:(NSInteger)count NS_SWIFT_NAME(setItemsInserted(id:index:count:));

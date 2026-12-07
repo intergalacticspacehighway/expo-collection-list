@@ -23,6 +23,7 @@ class ExpoCollectionListModule : Module() {
         "onEndReached",
         "onStartReached",
         "onViewableRangeChange",
+        "onListLoad",
       )
 
       Prop("itemCount") { view: CollectionListView, itemCount: Int ->
@@ -78,6 +79,10 @@ class ExpoCollectionListModule : Module() {
         if (insert != null && insert.size == 3) {
           view.setItemsInserted(insert[0], insert[1], insert[2])
         }
+      }
+
+      Prop("initialScrollOffset") { view: CollectionListView, offset: Double? ->
+        view.setInitialScrollOffset(offset?.toFloat() ?: -1f)
       }
 
       Prop("showsVerticalScrollIndicator") { view: CollectionListView, shows: Boolean? ->

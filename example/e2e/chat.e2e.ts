@@ -136,3 +136,44 @@ test('Chat does not move when a message is sent while older messages show', asyn
   await screen.getByTestId('scroll-end').tap();
   await expect(screen.getByText(/^New message \d+/)).toBeVisible();
 });
+
+test(
+  'Chat stays at the end when a bottom inset is added or removed, and keeps new messages above it',
+  { platforms: ['ios'] },
+  async ({ app, device, screen }) => {
+    await app.open();
+    await openExample(screen, 'chat');
+    const list = await boxOf(screen.getByTestId('list'));
+    const slack = tolerance(list);
+    await expect(screen.getByText(NEWEST)).toBeVisible();
+    // The distance from the newest bubble to the bottom of the list, minus `inset`.
+    const expectAtEnd = async (inset: number) => {
+      const bubbles = await boxesInside(device, 'chat-bubble', list);
+      const last = bubbles[bubbles.length - 1];
+      const gap = list.y + list.height - (last.y + last.height) - inset;
+      expect(gap).toBeGreaterThanOrEqual(-slack);
+      expect(gap).toBeLessThan(slack * 4);
+    };
+
+    // The inset is { bottom: 120 }.
+    await screen.getByTestId('toggle-inset').tap();
+    await expect(screen.getByText('No inset')).toBeVisible();
+    await expectAtEnd(120);
+
+    for (const n of [1, 2]) {
+      await screen.getByTestId('send').tap();
+      await expect(screen.getByText(new RegExp(`^New message ${n}\\b`))).toBeVisible();
+      await expectAtEnd(120);
+    }
+
+    // scrollToEnd stops at the inset.
+    await screen.getByTestId('list').swipe({ direction: 'down' });
+    await screen.getByTestId('scroll-end').tap();
+    await expect(screen.getByText(/^New message 2\b/)).toBeVisible();
+    await expectAtEnd(120);
+
+    await screen.getByTestId('toggle-inset').tap();
+    await expect(screen.getByText('Inset')).toBeVisible();
+    await expectAtEnd(0);
+  }
+);

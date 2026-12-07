@@ -11,7 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { FlatList, Platform, StyleSheet, View } from 'react-native';
+import { FlatList, I18nManager, Keyboard, Platform, StyleSheet, View } from 'react-native';
 import type {
   GestureResponderEvent,
   HostInstance,
@@ -21,6 +21,8 @@ import type {
   ViewProps,
   ViewStyle,
 } from 'react-native';
+
+import TextInputState from './textInputState';
 
 export type CollectionListRenderItemInfo<T> = {
   readonly item: T;
@@ -164,10 +166,62 @@ export type CollectionListProps<T> = {
   onMomentumScrollEnd?: (event: CollectionListScrollEvent) => void;
   /** Minimum time between two `onScroll` events, in milliseconds, as in a `ScrollView`. Default: 0 (each frame). */
   scrollEventThrottle?: number;
+  /**
+   * Whether a drag closes the keyboard, as in a `ScrollView`: `'none'` (default), `'on-drag'`, or
+   * `'interactive'` (iOS only: the keyboard follows the finger).
+   */
+  keyboardDismissMode?: 'none' | 'on-drag' | 'interactive';
+  /**
+   * Whether a tap closes the keyboard, as in a `ScrollView`. `'never'`: a tap outside the focused
+   * text input closes the keyboard, and the items do not get it. `'handled'`: a tap closes the
+   * keyboard when no item handles it. `'always'`: taps do not close the keyboard. Default:
+   * `'always'` (a `ScrollView` uses `'never'`).
+   */
+  keyboardShouldPersistTaps?: 'always' | 'never' | 'handled';
+  /**
+   * The padding of the content, as in a `ScrollView`. Only padding is used: the top padding goes
+   * above the header, the bottom padding below the footer, and the side padding into each item.
+   */
+  contentContainerStyle?: StyleProp<ViewStyle>;
+  /**
+   * iOS only, as in a `ScrollView`. Only `top` and `bottom` are used. The content can scroll under
+   * the inset, and the start and end of the list are inside it. `scrollToIndex` puts items in the
+   * area inside the inset.
+   */
+  contentInset?: { top?: number; bottom?: number };
+  /** iOS only, as in a `ScrollView`. Only `top` and `bottom` are used. */
+  scrollIndicatorInsets?: { top?: number; bottom?: number };
+  /** iOS only, as in a `ScrollView`. Default: `true`. */
+  automaticallyAdjustsScrollIndicatorInsets?: boolean;
+  /** iOS only, as in a `ScrollView`. Default: `'never'`. */
+  contentInsetAdjustmentBehavior?: 'automatic' | 'scrollableAxes' | 'never' | 'always';
+  /**
+   * The content offset of the first layout, when there is no `initialScrollIndex`. The list uses
+   * the estimated heights for items that are not measured yet. iOS and Android only.
+   */
+  initialScrollOffset?: number;
+  /**
+   * Called once, when the list has its first position (for example, at `initialScrollIndex`) and
+   * the items on the screen are mounted. iOS and Android only.
+   */
+  onLoad?: () => void;
+  /** When this value changes, the rendered items render again, as in a `FlatList`. */
+  extraData?: unknown;
+  onLayout?: ViewProps['onLayout'];
+  onTouchStart?: ViewProps['onTouchStart'];
+  onTouchMove?: ViewProps['onTouchMove'];
+  onTouchEnd?: ViewProps['onTouchEnd'];
+  onTouchCancel?: ViewProps['onTouchCancel'];
   style?: StyleProp<ViewStyle>;
   testID?: string;
   ref?: React.Ref<CollectionListMethods>;
 };
+
+type TouchProps = Pick<
+  CollectionListProps<unknown>,
+  'onTouchStart' | 'onTouchMove' | 'onTouchEnd' | 'onTouchCancel'
+>;
+type KeyboardPersistTaps = NonNullable<CollectionListProps<unknown>['keyboardShouldPersistTaps']>;
 
 type ScrollEventProps = Pick<
   CollectionListProps<unknown>,
@@ -204,9 +258,17 @@ type NativeListProps = ViewProps &
     viewabilityThreshold?: number;
     viewabilityAreaMode?: boolean;
     autoscrollToEndThreshold?: number;
+    initialScrollOffset?: number;
+    // iOS only: [top, bottom].
+    contentInset?: readonly number[];
+    scrollIndicatorInsets?: readonly number[];
+    automaticallyAdjustsScrollIndicatorInsets?: boolean;
+    contentInsetAdjustmentBehavior?: string;
+    keyboardDismissMode?: string;
     // Without an `onScroll`, native sends only the first scroll event of each drag, which the
     // responder system needs.
     scrollEventsEnabled?: boolean;
+    onListLoad?: () => void;
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
     onEndReached?: (event: EdgeReachedEvent) => void;
     onStartReached?: (event: EdgeReachedEvent) => void;
@@ -306,6 +368,10 @@ type ItemProps = {
   renderItem: (info: CollectionListRenderItemInfo<any>) => React.ReactNode;
   // The separator below the item, or null for the last item.
   Separator: React.ComponentType<{ leadingItem: any }> | null;
+  // The cell style, with the side padding of `contentContainerStyle`.
+  style: StyleProp<ViewStyle>;
+  // Only read by `memo`: a new value renders the item again.
+  extraData: unknown;
 };
 
 // Items that stay in the rendered range do not render again when the range changes.
@@ -315,10 +381,11 @@ const CollectionListItem = memo(function CollectionListItem({
   cellIndex,
   renderItem,
   Separator,
+  style,
 }: ItemProps) {
   const Cell = NativeCell!;
   return (
-    <Cell index={cellIndex} style={styles.cell}>
+    <Cell index={cellIndex} style={style}>
       {renderItem({ item, index })}
       {Separator != null ? <Separator leadingItem={item} /> : null}
     </Cell>
@@ -340,6 +407,8 @@ type ExtraProps = {
   cellIndex: number;
   component: CollectionListComponent | undefined;
   style?: StyleProp<ViewStyle>;
+  // The cell style, with the padding of `contentContainerStyle`.
+  cellStyle: StyleProp<ViewStyle>;
 };
 
 // The header, the footer or the empty component, in its own native cell.
@@ -347,11 +416,12 @@ const CollectionListExtra = memo(function CollectionListExtra({
   cellIndex,
   component,
   style,
+  cellStyle,
 }: ExtraProps) {
   const Cell = NativeCell!;
   const content = renderComponent(component);
   return (
-    <Cell index={cellIndex} style={styles.cell}>
+    <Cell index={cellIndex} style={cellStyle}>
       {style != null ? <View style={style}>{content}</View> : content}
     </Cell>
   );
@@ -408,6 +478,26 @@ function countPrepended<T>(
   return 0;
 }
 
+type ContentPadding = { top: number; bottom: number; left: number; right: number };
+
+/** The padding of `contentContainerStyle`, in points. Other styles are not used. */
+function contentPadding(style: StyleProp<ViewStyle>): ContentPadding {
+  const flat = (StyleSheet.flatten(style) ?? {}) as ViewStyle;
+  const value = (padding: unknown) => (typeof padding === 'number' ? padding : undefined);
+  const all = value(flat.padding) ?? 0;
+  const vertical = value(flat.paddingVertical) ?? all;
+  const horizontal = value(flat.paddingHorizontal) ?? all;
+  const start = value(flat.paddingStart);
+  const end = value(flat.paddingEnd);
+  const rtl = I18nManager.isRTL;
+  return {
+    top: value(flat.paddingTop) ?? vertical,
+    bottom: value(flat.paddingBottom) ?? vertical,
+    left: (rtl ? end : start) ?? value(flat.paddingLeft) ?? horizontal,
+    right: (rtl ? start : end) ?? value(flat.paddingRight) ?? horizontal,
+  };
+}
+
 const NO_INSERT: readonly number[] = [0, 0, 0];
 const DEFAULT_EDGE_THRESHOLD = 2;
 
@@ -456,19 +546,72 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     onMomentumScrollBegin,
     onMomentumScrollEnd,
     scrollEventThrottle,
+    keyboardDismissMode,
+    keyboardShouldPersistTaps = 'always',
+    contentContainerStyle,
+    contentInset,
+    scrollIndicatorInsets,
+    automaticallyAdjustsScrollIndicatorInsets,
+    contentInsetAdjustmentBehavior,
+    initialScrollOffset,
+    extraData,
+    onLayout,
+    onTouchStart,
+    onTouchMove,
+    onTouchEnd,
+    onTouchCancel,
     style,
     testID,
     ref,
   } = props;
   const nativeRef = useRef<NativeListMethods>(null);
-  const responderProps = useScrollResponder();
+  const responderProps = useScrollResponder(keyboardShouldPersistTaps, {
+    onTouchStart,
+    onTouchMove,
+    onTouchEnd,
+    onTouchCancel,
+  });
+  const padding = contentPadding(contentContainerStyle);
+  const {
+    top: paddingTop,
+    bottom: paddingBottom,
+    left: paddingLeft,
+    right: paddingRight,
+  } = padding;
+  // Cell styles with the padding. They stay the same objects while the padding does not change,
+  // so the items do not render again.
+  const itemCellStyle = useMemo(
+    () =>
+      paddingLeft !== 0 || paddingRight !== 0
+        ? [styles.cell, { paddingLeft, paddingRight }]
+        : styles.cell,
+    [paddingLeft, paddingRight]
+  );
+  const headerCellStyle = useMemo(
+    () => [styles.cell, { paddingTop, paddingLeft, paddingRight }],
+    [paddingTop, paddingLeft, paddingRight]
+  );
+  const footerCellStyle = useMemo(
+    () => [styles.cell, { paddingBottom, paddingLeft, paddingRight }],
+    [paddingBottom, paddingLeft, paddingRight]
+  );
+  const insetTop = contentInset?.top ?? 0;
+  const insetBottom = contentInset?.bottom ?? 0;
+  const nativeContentInset = useMemo(() => [insetTop, insetBottom], [insetTop, insetBottom]);
+  const indicatorTop = scrollIndicatorInsets?.top ?? 0;
+  const indicatorBottom = scrollIndicatorInsets?.bottom ?? 0;
+  const nativeIndicatorInsets = useMemo(
+    () => [indicatorTop, indicatorBottom],
+    [indicatorTop, indicatorBottom]
+  );
   const flatListRef = useRef<FlatList<T>>(null);
   const getKey: (item: T, index: number) => string = keyExtractor ?? defaultKeyExtractor;
 
+  // The top and bottom padding of `contentContainerStyle` are in the header and footer cells.
   const layout = cellLayout(
     data.length,
-    ListHeaderComponent != null,
-    ListFooterComponent != null,
+    ListHeaderComponent != null || paddingTop > 0,
+    ListFooterComponent != null || paddingBottom > 0,
     ListEmptyComponent != null
   );
   const layoutRef = useRef(layout);
@@ -604,6 +747,18 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     }
   }, []);
 
+  const handleLoad = useCallback(() => {
+    latest.current.onLoad?.();
+  }, []);
+
+  // On Android, `keyboardDismissMode="on-drag"` closes the keyboard when a drag starts, as in a
+  // `ScrollView`. On iOS, the scroll view does it.
+  const dismissesKeyboardOnDrag = Platform.OS === 'android' && keyboardDismissMode === 'on-drag';
+  const handleScrollBeginDrag = useCallback((event: CollectionListScrollEvent) => {
+    Keyboard.dismiss();
+    latest.current.onScrollBeginDrag?.(event);
+  }, []);
+
   const handleEndReached = useCallback((event: EdgeReachedEvent) => {
     if (latest.current.data.length > 0) {
       latest.current.onEndReached?.({ distanceFromEnd: event.nativeEvent.distance });
@@ -706,6 +861,15 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     return (
       <FlatList
         {...scrollEventProps}
+        contentContainerStyle={contentContainerStyle}
+        extraData={extraData}
+        keyboardDismissMode={keyboardDismissMode}
+        keyboardShouldPersistTaps={props.keyboardShouldPersistTaps}
+        onLayout={onLayout}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchCancel}
         ListEmptyComponent={ListEmptyComponent ?? undefined}
         ListFooterComponent={ListFooterComponent ?? undefined}
         ListFooterComponentStyle={ListFooterComponentStyle}
@@ -741,6 +905,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       cells.push(
         <CollectionListExtra
           cellIndex={cellIndex}
+          cellStyle={headerCellStyle}
           component={ListHeaderComponent}
           key="__collection_list_header__"
           style={ListHeaderComponentStyle}
@@ -750,6 +915,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       cells.push(
         <CollectionListExtra
           cellIndex={cellIndex}
+          cellStyle={footerCellStyle}
           component={ListFooterComponent}
           key="__collection_list_footer__"
           style={ListFooterComponentStyle}
@@ -759,6 +925,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       cells.push(
         <CollectionListExtra
           cellIndex={cellIndex}
+          cellStyle={itemCellStyle}
           component={ListEmptyComponent}
           key="__collection_list_empty__"
         />
@@ -774,6 +941,8 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
           key={getKey(item, index)}
           renderItem={renderItem}
           Separator={index < layout.dataCount - 1 ? Separator : null}
+          style={itemCellStyle}
+          extraData={extraData}
         />
       );
     }
@@ -797,6 +966,15 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     <NativeList
       {...scrollEventProps}
       {...responderProps}
+      onScrollBeginDrag={dismissesKeyboardOnDrag ? handleScrollBeginDrag : onScrollBeginDrag}
+      onLayout={onLayout}
+      onListLoad={handleLoad}
+      initialScrollOffset={initialScrollOffset}
+      keyboardDismissMode={keyboardDismissMode}
+      contentInset={nativeContentInset}
+      scrollIndicatorInsets={nativeIndicatorInsets}
+      automaticallyAdjustsScrollIndicatorInsets={automaticallyAdjustsScrollIndicatorInsets}
+      contentInsetAdjustmentBehavior={contentInsetAdjustmentBehavior}
       estimatedItemSize={estimatedItemSize}
       initialScrollIndex={
         initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
@@ -830,39 +1008,112 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
 
 type ResponderProps = Pick<
   ViewProps,
-  'onTouchStart' | 'onTouchMove' | 'onTouchEnd' | 'onTouchCancel' | 'onResponderTerminationRequest'
+  | 'onTouchStart'
+  | 'onTouchMove'
+  | 'onTouchEnd'
+  | 'onTouchCancel'
+  | 'onResponderTerminationRequest'
+  | 'onStartShouldSetResponderCapture'
+  | 'onStartShouldSetResponder'
+  | 'onResponderRelease'
 > & {
   // The React Native responder system reads this prop, but `ViewProps` does not declare it.
   onScrollShouldSetResponder?: () => boolean;
 };
+
+// A finger that moves more than this distance, in points, scrolls the list. The list then does
+// not close the keyboard when the finger lifts.
+const TAP_SLOP = 10;
+
+/**
+ * Whether a tap can close the keyboard, as in a `ScrollView`: a text input has focus, and the
+ * keyboard can be open.
+ */
+function keyboardIsDismissible(): boolean {
+  const focused = TextInputState.currentlyFocusedInput();
+  if (focused == null || !TextInputState.isTextInput(focused)) {
+    return false;
+  }
+  // Before Android 11, the keyboard events are not reliable.
+  const eventsAreUnreliable = Platform.OS === 'android' && Number(Platform.Version) < 30;
+  return eventsAreUnreliable || Keyboard.isVisible();
+}
 
 /**
  * As in a `ScrollView`: when the user drags the list, the list takes the touch from the view
  * under the finger, so that the view does not get a press when the finger lifts (for example, a
  * `Pressable` or a `TextInput` in an item). React Native offers the touch to the list on each
  * scroll event that the user causes while a finger is down.
+ *
+ * With `keyboardShouldPersistTaps` `'never'` or `'handled'`, the list also takes taps that close
+ * the keyboard, as a `ScrollView` does.
  */
-function useScrollResponder(): ResponderProps {
-  const isTouching = useRef(false);
+function useScrollResponder(
+  persistTaps: KeyboardPersistTaps,
+  touchProps: TouchProps
+): ResponderProps {
+  const touch = useRef({ touching: false, moved: false, x: 0, y: 0 });
+  const latestTouchProps = useRef(touchProps);
+  useLayoutEffect(() => {
+    latestTouchProps.current = touchProps;
+  });
   return useMemo(() => {
+    const state = touch.current;
     const updateTouching = (event: GestureResponderEvent) => {
-      isTouching.current = event.nativeEvent.touches.length !== 0;
+      state.touching = event.nativeEvent.touches.length !== 0;
     };
-    return {
-      onTouchStart: () => {
-        isTouching.current = true;
+    const props: ResponderProps = {
+      onTouchStart: (event) => {
+        state.touching = true;
+        state.moved = false;
+        state.x = event.nativeEvent.pageX;
+        state.y = event.nativeEvent.pageY;
+        latestTouchProps.current.onTouchStart?.(event);
       },
-      onTouchMove: updateTouching,
-      onTouchEnd: updateTouching,
-      onTouchCancel: () => {
-        isTouching.current = false;
+      onTouchMove: (event) => {
+        updateTouching(event);
+        const { pageX, pageY } = event.nativeEvent;
+        if (Math.abs(pageX - state.x) > TAP_SLOP || Math.abs(pageY - state.y) > TAP_SLOP) {
+          state.moved = true;
+        }
+        latestTouchProps.current.onTouchMove?.(event);
       },
-      onScrollShouldSetResponder: () => isTouching.current,
+      onTouchEnd: (event) => {
+        updateTouching(event);
+        latestTouchProps.current.onTouchEnd?.(event);
+      },
+      onTouchCancel: (event) => {
+        state.touching = false;
+        latestTouchProps.current.onTouchCancel?.(event);
+      },
+      onScrollShouldSetResponder: () => {
+        if (state.touching) {
+          state.moved = true;
+        }
+        return state.touching;
+      },
       // The list takes the touch only when it scrolls, and a `ScrollView` keeps the touch after
       // it scrolls.
       onResponderTerminationRequest: () => false,
     };
-  }, []);
+    if (persistTaps === 'always') {
+      return props;
+    }
+    const tapsOutsideFocusedInput = (event: GestureResponderEvent) =>
+      keyboardIsDismissible() && event.target !== TextInputState.currentlyFocusedInput();
+    const onResponderRelease = (event: GestureResponderEvent) => {
+      updateTouching(event);
+      const focused = TextInputState.currentlyFocusedInput();
+      if (focused != null && !state.moved && keyboardIsDismissible() && event.target !== focused) {
+        TextInputState.blurTextInput(focused);
+      }
+    };
+    return persistTaps === 'never'
+      ? // The list takes the tap before the items, so that the tap only closes the keyboard.
+        { ...props, onStartShouldSetResponderCapture: tapsOutsideFocusedInput, onResponderRelease }
+      : // The list takes the tap when no item takes it.
+        { ...props, onStartShouldSetResponder: tapsOutsideFocusedInput, onResponderRelease };
+  }, [persistTaps]);
 }
 
 const styles = StyleSheet.create({

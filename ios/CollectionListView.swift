@@ -14,6 +14,7 @@ class CollectionListView: ExpoView {
   let onEndReached = EventDispatcher()
   let onStartReached = EventDispatcher()
   let onViewableRangeChange = EventDispatcher()
+  let onListLoad = EventDispatcher()
   private(set) lazy var controller = ECLCollectionListController(hostView: self)
 
   required init(appContext: AppContext? = nil) {

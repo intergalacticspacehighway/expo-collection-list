@@ -59,7 +59,13 @@ listRef.current?.scrollToIndex({ index: 0 });
 | `onViewableItemsChanged`, `viewabilityConfig` | | As in `FlatList`. `waitForInteraction` is not supported. |
 | `autoscrollToEndThreshold` | | For a chat: when the list is within this distance (dp) of the end, it stays at the end when items are added. |
 | `onScroll`, `onScrollBeginDrag`, `onScrollEndDrag`, `onMomentumScrollBegin`, `onMomentumScrollEnd`, `scrollEventThrottle` | | As in `ScrollView`, with the same payloads. |
-| `showsVerticalScrollIndicator`, `style`, `testID` | | Give the list a size, for example `{ flex: 1 }`. |
+| `initialScrollOffset` | | Content offset when the list first shows, if there is no `initialScrollIndex`. |
+| `onLoad` | | Called once, when the list has its first position and the items on the screen are mounted. |
+| `extraData` | | As in `FlatList`: a new value renders the items again. |
+| `contentContainerStyle` | | Only padding is used. |
+| `keyboardDismissMode`, `keyboardShouldPersistTaps` | `'none'`, `'always'` | As in `ScrollView`. Note the `keyboardShouldPersistTaps` default. |
+| `contentInset`, `scrollIndicatorInsets`, `automaticallyAdjustsScrollIndicatorInsets`, `contentInsetAdjustmentBehavior` | | iOS only, as in `ScrollView`. Only `top` and `bottom` insets. `contentInsetAdjustmentBehavior` defaults to `'never'`. |
+| `showsVerticalScrollIndicator`, `onLayout`, `onTouchStart`, `onTouchMove`, `onTouchEnd`, `onTouchCancel`, `style`, `testID` | | Give the list a size, for example `{ flex: 1 }`. |
 
 ### Methods
 
@@ -111,7 +117,7 @@ const onScroll = useAnimatedScrollHandler((event) => {
 
 ## Example app
 
-The [`example`](example) app has eight lists: Chat (10,000 messages), Feed, Photos, Contacts (sticky headers), Form (text fields), Store (carousels), Pages (pagination at both ends) and Scroll events (Reanimated). It uses the Expo SDK 59 canary with React Native 0.89.
+The [`example`](example) app has nine lists: Chat (10,000 messages), Feed, Photos, Contacts (sticky headers), Form (text fields), Inbox (keyboard, padding and insets), Store (carousels), Pages (pagination at both ends) and Scroll events (Reanimated). It uses the Expo SDK 59 canary with React Native 0.89.
 
 ```sh
 npm install   # in the repository root
@@ -121,7 +127,7 @@ npx expo run:ios       # or: npx expo run:android
 
 ## Tests
 
-The example app has end-to-end tests in [`example/e2e`](example/e2e), with the [e2e](https://e2e.com) runner. They use only locators, so they need no AI model. They check the chat (open at the end, no overlap, stick to the end), sticky headers, pagination, scroll methods, separators, `measure`, touches in items, and the number of mounted items and views. Run them before and after a change.
+The example app has end-to-end tests in [`example/e2e`](example/e2e), with the [e2e](https://e2e.com) runner. They use only locators, so they need no AI model. They check the chat (open at the end, no overlap, stick to the end), sticky headers, pagination, scroll methods, keyboard taps and drags, content padding and insets, separators, `measure`, touches in items, and the number of mounted items and views. Run them before and after a change.
 
 Build a Release app and install it first:
 

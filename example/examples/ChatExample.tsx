@@ -96,9 +96,13 @@ function createSentMessage(previous: ChatItem | undefined): Message {
   };
 }
 
+const CHAT_INSET = { bottom: 120 };
+
 export function ChatExample({ onBack }: { onBack: () => void }) {
   const [data, setData] = useState(() => createChat(MESSAGE_COUNT));
   const listRef = useRef<CollectionListMethods>(null);
+  // iOS only: a bottom inset, as a keyboard or a composer that floats over the list would add.
+  const [inset, setInset] = useState(false);
 
   const scrollToLatest = useCallback((animated: boolean) => {
     listRef.current?.scrollToEnd({ animated });
@@ -145,6 +149,13 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
             testID="scroll-top">
             <Text style={styles.headerButtonText}>Top</Text>
           </Pressable>
+          <Pressable
+            onPress={() => setInset((value) => !value)}
+            hitSlop={8}
+            style={styles.headerButton}
+            testID="toggle-inset">
+            <Text style={styles.headerButtonText}>{inset ? 'No inset' : 'Inset'}</Text>
+          </Pressable>
         </View>
       </SafeAreaView>
 
@@ -158,6 +169,7 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
         // A chat opens at the newest message. The list is not inverted, so it starts at the end.
         initialScrollIndex={data.length - 1}
         autoscrollToEndThreshold={100}
+        contentInset={inset ? CHAT_INSET : undefined}
         style={styles.list}
         testID="list"
       />

@@ -7,6 +7,7 @@ import { ChatExample } from './examples/ChatExample';
 import { ContactsExample } from './examples/ContactsExample';
 import { FeedExample } from './examples/FeedExample';
 import { FormExample } from './examples/FormExample';
+import { InboxExample } from './examples/InboxExample';
 import { PaginationExample } from './examples/PaginationExample';
 import { PhotosExample } from './examples/PhotosExample';
 import { ScrollEventsExample } from './examples/ScrollEventsExample';
@@ -38,6 +39,12 @@ const EXAMPLES = {
     title: 'Form',
     description: '500 text fields: single line, email, number, and multiline fields that grow.',
     Component: FormExample,
+  },
+  inbox: {
+    title: 'Inbox',
+    description:
+      'A thread list with a search field: content padding, taps and drags that close the keyboard, onLoad, extraData and initialScrollOffset.',
+    Component: InboxExample,
   },
   store: {
     title: 'Store',
