@@ -103,7 +103,11 @@ export type CollectionListProps<T> = {
    * list uses the value only for its first layout. iOS and Android only.
    */
   initialScrollIndex?: number;
-  /** Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1. */
+  /**
+   * Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1.
+   * While the user scrolls, the list renders 1.5 times this distance ahead and half of it behind,
+   * and more ahead when the list scrolls fast.
+   */
   prerenderRatio?: number;
   showsVerticalScrollIndicator?: boolean;
   /**

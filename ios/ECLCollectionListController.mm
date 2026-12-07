@@ -25,6 +25,16 @@ static NSString *const ECLReuseIdentifier = @"ECLCollectionListHostCell";
 // than this, so that each measurement does not move every unmeasured item.
 static const CGFloat ECLEstimateTolerance = 0.5;
 
+// Render ahead while the list scrolls. See `_updateRenderRange`.
+static const CGFloat ECLDirectionalMinSpeed = 300; // points per second
+static const CGFloat ECLAheadFactor = 1.5;
+static const CGFloat ECLBehindFactor = 0.5;
+static const CGFloat ECLLookaheadSeconds = 0.25;
+static const CGFloat ECLMaxLookaheadFactor = 2;
+static const NSTimeInterval ECLAsyncRequestTimeout = 0.3;
+static const NSTimeInterval ECLVelocityMaxAge = 0.1;
+static const NSTimeInterval ECLVelocityMinInterval = 0.004;
+
 namespace {
 
 struct IndexRange {
@@ -455,6 +465,14 @@ struct PublishedOrigin {
   // every frame.
   IndexRange _lastSyncRequest;
   IndexRange _lastAsyncRequest;
+  // When the last asynchronous request was sent, or 0 when the mounted cells
+  // changed after it. See `_updateRenderRange`.
+  NSTimeInterval _asyncRequestTime;
+  // The scroll velocity in points per second, positive when the user scrolls
+  // down, the time of the scroll that set it, and the offset of that scroll.
+  CGFloat _scrollVelocity;
+  NSTimeInterval _scrollVelocityTime;
+  CGFloat _velocityOffset;
 
   // Item that `scrollToIndex` scrolled to, or -1. Its position is an estimate
   // until it is measured, so the list scrolls to it again after each layout
@@ -795,6 +813,7 @@ struct PublishedOrigin {
 {
   _lastSyncRequest = kEmptyRange;
   _lastAsyncRequest = kEmptyRange;
+  _asyncRequestTime = 0;
   [self _setNeedsLayoutUpdate];
 }
 
@@ -1232,6 +1251,19 @@ struct PublishedOrigin {
  * - Otherwise, if less than half of the prerender distance is mounted, or far
  *   more than the prerender rect is mounted, the request is asynchronous: it
  *   asks for the whole prerender rect, which also unmounts items outside it.
+ *
+ * At rest, the prerender rect extends by `prerenderRatio` visible heights above
+ * and below. While the user scrolls, it extends 1.5 times as far ahead and half
+ * as far behind, plus the distance that the list scrolls in a quarter of a
+ * second (up to two more prerender distances). Rows ahead are then rendered
+ * before they are needed, so the list rarely needs a synchronous render, which
+ * blocks the main thread. Fewer rows behind make each commit cheaper.
+ *
+ * Only one asynchronous request waits for JavaScript at a time. Each request is
+ * a React render and a commit, so requests that the next commit fulfills anyway
+ * are not sent. A new request is sent while one waits only when the waiting
+ * request does not cover the minimum range (the list scrolls faster than
+ * JavaScript renders, or it changes direction), or after a timeout.
  */
 - (void)_updateRenderRange
 {
@@ -1267,18 +1299,83 @@ struct PublishedOrigin {
   }
 
   CGFloat prerenderDistance = height * _prerenderRatio;
-  IndexRange prerender = [self _rangeOfItemsFromOffset:top - prerenderDistance toOffset:bottom + prerenderDistance];
-  IndexRange minimum = [self _rangeOfItemsFromOffset:top - prerenderDistance / 2
-                                            toOffset:bottom + prerenderDistance / 2];
+  CGFloat above = prerenderDistance;
+  CGFloat below = prerenderDistance;
+  CGFloat velocity = [self _currentScrollVelocity];
+  CGFloat speed = std::abs(velocity);
+  if (speed >= ECLDirectionalMinSpeed) {
+    CGFloat ahead = prerenderDistance * ECLAheadFactor +
+        std::min(speed * ECLLookaheadSeconds, prerenderDistance * ECLMaxLookaheadFactor);
+    CGFloat behind = prerenderDistance * ECLBehindFactor;
+    above = velocity > 0 ? behind : ahead;
+    below = velocity > 0 ? ahead : behind;
+  }
+  IndexRange prerender = [self _rangeOfItemsFromOffset:top - above toOffset:bottom + below];
+  IndexRange minimum = [self _rangeOfItemsFromOffset:top - above / 2 toOffset:bottom + below / 2];
   IndexRange mounted = [self _mountedRangeAround:visible];
 
   BOOL needsMore = !mounted.contains(minimum);
   BOOL needsTrim = mounted.size() > 2 * prerender.size() + 4;
-  if ((needsMore || needsTrim) && !(prerender == _lastAsyncRequest)) {
-    _lastAsyncRequest = prerender;
-    [hostView dispatchEvent:@"onRenderRangeChange"
-                    payload:@{@"first" : @(prerender.first), @"last" : @(prerender.last), @"sync" : @NO}];
+  // One commit adds at most one visible height (or prerender distance) of
+  // items on each side, so that one frame does not mount many items. The next
+  // request adds more after it commits.
+  CGFloat step = std::max(prerenderDistance, height);
+  IndexRange request = prerender;
+  request.first = std::max(
+      request.first, [self _rangeOfItemsFromOffset:_tops[mounted.first] - step toOffset:_tops[mounted.first]].first);
+  request.last = std::min(
+      request.last,
+      [self _rangeOfItemsFromOffset:_tops[mounted.last + 1] toOffset:_tops[mounted.last + 1] + step].last);
+  if (!(needsMore || needsTrim) || request == _lastAsyncRequest) {
+    return;
   }
+  NSTimeInterval now = CACurrentMediaTime();
+  if (!_lastAsyncRequest.isEmpty() && _asyncRequestTime != 0 && now - _asyncRequestTime < ECLAsyncRequestTimeout &&
+      _lastAsyncRequest.contains(minimum)) {
+    // JavaScript still renders the last request, and its commit covers the
+    // minimum range.
+    return;
+  }
+  _lastAsyncRequest = request;
+  _asyncRequestTime = now;
+  [hostView dispatchEvent:@"onRenderRangeChange"
+                  payload:@{@"first" : @(request.first), @"last" : @(request.last), @"sync" : @NO}];
+}
+
+- (void)_updateScrollVelocity
+{
+  UIScrollView *scrollView = _collectionView;
+  CGFloat offset = scrollView.contentOffset.y;
+  CGFloat delta = offset - _velocityOffset;
+  _velocityOffset = offset;
+  // Offset changes from layout updates and scrolls from code are not a
+  // velocity.
+  if (delta == 0 || !(scrollView.isDragging || scrollView.isDecelerating)) {
+    return;
+  }
+  NSTimeInterval now = CACurrentMediaTime();
+  NSTimeInterval elapsed = now - _scrollVelocityTime;
+  _scrollVelocityTime = now;
+  if (elapsed > ECLVelocityMaxAge) {
+    // The first scroll after a pause gives no velocity.
+    _scrollVelocity = 0;
+    return;
+  }
+  CGFloat velocity = delta / std::max(elapsed, ECLVelocityMinInterval);
+  _scrollVelocity =
+      velocity * _scrollVelocity <= 0 ? velocity : _scrollVelocity + (velocity - _scrollVelocity) * 0.3;
+}
+
+// The scroll velocity in points per second, or 0 when the user does not scroll
+// the list.
+- (CGFloat)_currentScrollVelocity
+{
+  UIScrollView *scrollView = _collectionView;
+  if (!(scrollView.isDragging || scrollView.isDecelerating) ||
+      CACurrentMediaTime() - _scrollVelocityTime > ECLVelocityMaxAge) {
+    return 0;
+  }
+  return _scrollVelocity;
 }
 
 #pragma mark - Edges and viewability
@@ -1387,6 +1484,7 @@ struct PublishedOrigin {
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
 {
+  [self _updateScrollVelocity];
   [self _updateRenderRange];
   [self _updateEdgesAndViewability];
   if (!_scrollEventsEnabled) {
@@ -1418,6 +1516,10 @@ struct PublishedOrigin {
                      withVelocity:(CGPoint)velocity
               targetContentOffset:(inout CGPoint *)targetContentOffset
 {
+  // The deceleration starts at this velocity (in points per millisecond). The
+  // list renders ahead for it before the first frame of the deceleration.
+  _scrollVelocity = velocity.y * 1000;
+  _scrollVelocityTime = CACurrentMediaTime();
   [self _dispatchScrollEvent:ECLScrollEventType::EndDrag velocity:velocity targetContentOffset:*targetContentOffset];
 }
 

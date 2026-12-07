@@ -25,6 +25,7 @@ import expo.modules.kotlin.jni.fabric.NativeStatePropsGetter
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import java.util.TreeMap
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -69,6 +70,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private val resizedCells = HashSet<CollectionListCellView>()
   // The positions of the mounted cells that React Native knows. See `publishCellOrigins`.
   private val publishedOrigins = HashMap<CollectionListCellView, PublishedOrigin>()
+  // Scratch state of `publishCellOrigins`, kept to not allocate in each frame.
+  private val offscreenCells = ArrayList<CollectionListCellView>()
+  private var originX = 0f
+  private var originY = 0f
   private var needsRemapCells = false
   private var needsReloadData = false
   private var needsLayout = false
@@ -79,6 +84,13 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // Direction of the last scroll: negative when the content moves down (the user scrolls up).
   private var lastScrollDy = 0
   private var lastAsyncRequest: IntRange? = null
+  // When the last asynchronous request was sent (`System.nanoTime`), or 0 when the mounted cells
+  // changed after it. See `updateRenderRange`.
+  private var asyncRequestTime = 0L
+  // The scroll velocity in pixels per second, positive when the user scrolls down, and the time of
+  // the scroll that set it.
+  private var scrollVelocity = 0f
+  private var scrollVelocityTime = 0L
 
   // The item that a scroll without animation goes to, until the user drags the list. Items above it
   // can change height after the scroll, so the list moves to it again after each update.
@@ -164,6 +176,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
         override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
           if (dy != 0) {
             lastScrollDy = dy
+            updateScrollVelocity(dy)
           }
           updateRenderRange()
           dispatchScrollEvent()
@@ -184,6 +197,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
         override fun onFling(velocityX: Int, velocityY: Int): Boolean {
           flingVelocityX = velocityX.toFloat()
           flingVelocityY = velocityY.toFloat()
+          // The fling starts at this velocity. The list renders ahead for it before the first frame
+          // of the fling.
+          scrollVelocity = flingVelocityY
+          scrollVelocityTime = System.nanoTime()
           return false
         }
       }
@@ -405,6 +422,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   private fun cellsDidChange() {
     lastSyncRequest = null
     lastAsyncRequest = null
+    asyncRequestTime = 0L
     scheduleUpdate()
   }
 
@@ -524,66 +542,112 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     if (reactChildren.isEmpty()) {
       return
     }
-    // A cell that is not on the screen is where the layout puts its item, from the first item on
-    // the screen.
-    var anchorPosition = -1
-    var anchorTop = 0
-    var anchorSum = 0L
+    // Cells that are not in the view tree are where the layout puts their items, from the first item
+    // on the screen. Their positions come from one pass over the heights, after this loop.
+    val offscreen = offscreenCells
+    offscreen.clear()
     for (cell in reactChildren) {
       val tag = cell.id
       if (tag <= 0) {
         continue
       }
-      var x: Float
-      var y: Float
-      val origin = originInList(cell)
-      if (origin != null) {
-        x = origin.first
-        y = origin.second
-      } else {
-        val index = cell.itemIndex
-        if (index !in 0 until itemCount) {
-          continue
+      if (cell.parent == null || !originInList(cell)) {
+        if (cell.itemIndex in 0 until itemCount) {
+          offscreen.add(cell)
         }
-        if (anchorPosition < 0) {
-          val anchor = (0 until layoutManager.listChildCount)
-            .mapNotNull { layoutManager.getChildAt(it) as? ItemContainer }
-            .firstOrNull { !it.isSticky } ?: return
-          anchorPosition = layoutManager.getPosition(anchor)
-          anchorTop = layoutManager.getDecoratedTop(anchor)
-          anchorSum = sumOfHeights(anchorPosition)
-        }
-        x = recyclerView.left.toFloat()
-        y = recyclerView.top + anchorTop + (sumOfHeights(index) - anchorSum).toFloat()
-      }
-      x = PixelUtil.toDIPFromPixel(x)
-      y = PixelUtil.toDIPFromPixel(y)
-      val published = publishedOrigins[cell]
-      if (published != null && published.tag == tag && published.x == x && published.y == y) {
         continue
       }
-      if (published != null && published.tag != tag) {
-        originRegistry.clearContentOrigin(published.tag)
-      }
-      publishedOrigins[cell] = PublishedOrigin(tag, x, y)
-      originRegistry.setContentOrigin(tag, x.toDouble(), y.toDouble())
+      publishOrigin(cell, tag, originX, originY)
     }
+    if (offscreen.isEmpty()) {
+      return
+    }
+    val anchor = (0 until layoutManager.listChildCount)
+      .firstNotNullOfOrNull { (layoutManager.getChildAt(it) as? ItemContainer)?.takeUnless { container -> container.isSticky } }
+    if (anchor == null) {
+      offscreen.clear()
+      return
+    }
+    val anchorPosition = layoutManager.getPosition(anchor)
+    val top = recyclerView.top + layoutManager.getDecoratedTop(anchor).toFloat()
+    offscreen.sortBy { it.itemIndex }
+    // The total height of the items above each cell, and above the anchor, in one pass over the
+    // mounted cells in index order.
+    val estimate = estimatedHeight()
+    val keys = cellsByIndex.keys.iterator()
+    var key = if (keys.hasNext()) keys.next() else Int.MAX_VALUE
+    var delta = 0L
+    fun sumBefore(end: Int): Long {
+      while (key < end) {
+        val height = heights.getOrElse(key) { -1 }
+        if (height >= 0) {
+          delta += height - estimate
+        }
+        key = if (keys.hasNext()) keys.next() else Int.MAX_VALUE
+      }
+      return estimate.toLong() * end + delta
+    }
+    // The anchor can be below some of the cells, so its sum is computed in the same pass.
+    var anchorSum = -1L
+    val sums = LongArray(offscreen.size)
+    for (i in offscreen.indices) {
+      val index = offscreen[i].itemIndex
+      if (anchorSum < 0 && anchorPosition <= index) {
+        anchorSum = sumBefore(anchorPosition)
+      }
+      sums[i] = sumBefore(index)
+    }
+    if (anchorSum < 0) {
+      anchorSum = sumBefore(anchorPosition)
+    }
+    val x = recyclerView.left.toFloat()
+    for (i in offscreen.indices) {
+      val cell = offscreen[i]
+      publishOrigin(cell, cell.id, x, top + (sums[i] - anchorSum).toFloat())
+    }
+    offscreen.clear()
   }
 
-  /** The position of a cell that is in the view tree of the list, in pixels, or null. */
-  private fun originInList(cell: CollectionListCellView): Pair<Float, Float>? {
+  /** Gives React Native the position of a cell, in pixels relative to the list, if it changed. */
+  private fun publishOrigin(cell: CollectionListCellView, tag: Int, xInPixels: Float, yInPixels: Float) {
+    val x = PixelUtil.toDIPFromPixel(xInPixels)
+    val y = PixelUtil.toDIPFromPixel(yInPixels)
+    val published = publishedOrigins[cell]
+    if (published != null && published.tag == tag && published.x == x && published.y == y) {
+      return
+    }
+    if (published != null && published.tag != tag) {
+      originRegistry.clearContentOrigin(published.tag)
+    }
+    if (published != null) {
+      published.tag = tag
+      published.x = x
+      published.y = y
+    } else {
+      publishedOrigins[cell] = PublishedOrigin(tag, x, y)
+    }
+    originRegistry.setContentOrigin(tag, x.toDouble(), y.toDouble())
+  }
+
+  /**
+   * Sets `originX` and `originY` to the position of a cell that is in the view tree of the list, in
+   * pixels, and returns true. Returns false if the cell is not in the view tree of the list.
+   */
+  private fun originInList(cell: CollectionListCellView): Boolean {
     var x = 0f
     var y = 0f
     var view: View = cell
     while (view !== this) {
       x += view.left + view.translationX
       y += view.top + view.translationY
-      val parent = view.parent as? View ?: return null
+      val parent = view.parent as? View ?: return false
       x -= parent.scrollX
       y -= parent.scrollY
       view = parent
     }
-    return x to y
+    originX = x
+    originY = y
+    return true
   }
 
   private fun unpublishOrigin(cell: CollectionListCellView) {
@@ -751,22 +815,44 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   private fun isRangeMounted(range: IntRange): Boolean = range.all { cellsByIndex.containsKey(it) }
 
-  /** Returns the range from `first` to `last`, extended by `distance` pixels on each side. */
-  private fun extendRange(first: Int, last: Int, distance: Float): IntRange {
+  /** Returns the range from `first` to `last`, extended by `above` and `below` pixels. */
+  private fun extendRange(first: Int, last: Int, above: Float, below: Float): IntRange {
     var start = first
     var covered = 0f
-    while (start > 0 && covered < distance) {
+    while (start > 0 && covered < above) {
       start--
       covered += heightOfItem(start)
     }
     var end = last
     covered = 0f
-    while (end < itemCount - 1 && covered < distance) {
+    while (end < itemCount - 1 && covered < below) {
       end++
       covered += heightOfItem(end)
     }
     return start..end
   }
+
+  private fun updateScrollVelocity(dy: Int) {
+    val now = System.nanoTime()
+    val elapsed = now - scrollVelocityTime
+    scrollVelocityTime = now
+    if (elapsed > VELOCITY_MAX_AGE_NANOS) {
+      // The first scroll after a pause gives no velocity.
+      scrollVelocity = 0f
+      return
+    }
+    // A layout can scroll more than once in a frame, so the time is at least a few milliseconds.
+    val velocity = dy * 1e9f / max(elapsed, VELOCITY_MIN_INTERVAL_NANOS)
+    scrollVelocity =
+      if (velocity * scrollVelocity <= 0f) velocity else scrollVelocity + (velocity - scrollVelocity) * 0.3f
+  }
+
+  /**
+   * The scroll velocity in pixels per second, or 0 when the list did not scroll recently. Layout
+   * changes do not count: the RecyclerView reports them as scrolls of 0.
+   */
+  private fun currentScrollVelocity(): Float =
+    if (System.nanoTime() - scrollVelocityTime > VELOCITY_MAX_AGE_NANOS) 0f else scrollVelocity
 
   /**
    * Requests the items that the visible and prerender rects need.
@@ -775,6 +861,17 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
    * - Otherwise, if less than half of the prerender distance is mounted, or far more than the
    *   prerender rect is mounted, the request is asynchronous: it asks for the whole prerender rect,
    *   which also unmounts items outside it.
+   *
+   * At rest, the prerender rect extends by `prerenderRatio` visible heights above and below. While
+   * the list scrolls, it extends 1.5 times as far ahead and half as far behind, plus the distance
+   * that the list scrolls in a quarter of a second (up to two more prerender distances). Rows ahead
+   * are then rendered before they are needed, so the list rarely needs a synchronous render, which
+   * blocks the UI thread. Fewer rows behind make each commit cheaper.
+   *
+   * Only one asynchronous request waits for JavaScript at a time. Each request is a React render
+   * and a commit, so requests that the next commit fulfills anyway are not sent. A new request is
+   * sent while one waits only when the waiting request does not cover the minimum range (the list
+   * scrolls faster than JavaScript renders, or it changes direction), or after a timeout.
    */
   internal fun updateRenderRange() {
     if (itemCount == 0 || !isAttachedToWindow || recyclerView.height <= 0) {
@@ -802,8 +899,17 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     }
 
     val distance = recyclerView.height * prerenderRatio
-    val prerender = extendRange(first, last, distance)
-    val minimum = extendRange(first, last, distance / 2)
+    val velocity = currentScrollVelocity()
+    var above = distance
+    var below = distance
+    if (abs(velocity) >= PixelUtil.toPixelFromDIP(DIRECTIONAL_MIN_SPEED_DP)) {
+      val ahead = distance * AHEAD_FACTOR + min(abs(velocity) * LOOKAHEAD_SECONDS, distance * MAX_LOOKAHEAD_FACTOR)
+      val behind = distance * BEHIND_FACTOR
+      above = if (velocity > 0) behind else ahead
+      below = if (velocity > 0) ahead else behind
+    }
+    val prerender = extendRange(first, last, above, below)
+    val minimum = extendRange(first, last, above / 2, below / 2)
     // The run of mounted items that contains the visible items. JavaScript also renders the sticky
     // item above its range, which can be far from the other items, so the run does not include it.
     var mountedFirst = first
@@ -818,10 +924,29 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     val mountedSize = mountedLast - mountedFirst + 1
     val prerenderSize = prerender.last - prerender.first + 1
     val needsTrim = mountedSize > 2 * prerenderSize + 4
-    if ((needsMore || needsTrim) && prerender != lastAsyncRequest) {
-      lastAsyncRequest = prerender
-      onRenderRangeChange(mapOf("first" to prerender.first, "last" to prerender.last, "sync" to false))
+    // One commit adds at most one visible height (or prerender distance) of items on each side, so
+    // that one frame does not mount many items. The next request adds more after it commits.
+    val step = max(distance, recyclerView.height.toFloat())
+    val request =
+      max(prerender.first, extendRange(mountedFirst, mountedFirst, step, 0f).first)..
+        min(prerender.last, extendRange(mountedLast, mountedLast, 0f, step).last)
+    if (!(needsMore || needsTrim) || request == lastAsyncRequest) {
+      return
     }
+    val now = System.nanoTime()
+    val waiting = lastAsyncRequest
+    if (
+      waiting != null &&
+      asyncRequestTime != 0L &&
+      now - asyncRequestTime < ASYNC_REQUEST_TIMEOUT_NANOS &&
+      waiting.first <= minimum.first &&
+      waiting.last >= minimum.last
+    ) {
+      return
+    }
+    lastAsyncRequest = request
+    asyncRequestTime = now
+    onRenderRangeChange(mapOf("first" to request.first, "last" to request.last, "sync" to false))
   }
 
   private fun dispatchSyncRenderRangeChange(range: IntRange) {
@@ -1344,6 +1469,16 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
 private const val MAX_UPDATE_PASSES = 3
 
+// Render ahead while the list scrolls. See `updateRenderRange`.
+private const val DIRECTIONAL_MIN_SPEED_DP = 300f
+private const val AHEAD_FACTOR = 1.5f
+private const val BEHIND_FACTOR = 0.5f
+private const val LOOKAHEAD_SECONDS = 0.25f
+private const val MAX_LOOKAHEAD_FACTOR = 2f
+private const val ASYNC_REQUEST_TIMEOUT_NANOS = 300_000_000L
+private const val VELOCITY_MAX_AGE_NANOS = 100_000_000L
+private const val VELOCITY_MIN_INTERVAL_NANOS = 4_000_000L
+
 /**
  * The synchronous render range request. React Native dispatches a synchronous event with a discrete
  * priority on the UI thread (`EventEmitter::experimental_flushSync`).
@@ -1384,7 +1519,7 @@ private class ListRecyclerView(context: Context) : RecyclerView(context) {
 }
 
 /** The position of a cell, in dp, that the list gave to React Native, and the tag of the cell then. */
-private data class PublishedOrigin(val tag: Int, val x: Float, val y: Float)
+private class PublishedOrigin(var tag: Int, var x: Float, var y: Float)
 
 private val originRegistry = NativeStatePropsGetter()
 
