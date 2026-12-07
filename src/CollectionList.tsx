@@ -106,6 +106,12 @@ export type CollectionListProps<T> = {
    */
   initialScrollIndex?: number;
   /**
+   * Opens the list at the end of its content, as a chat does: the bottom of the last item (or of
+   * the footer) at the bottom of the list, also when that item is taller than the list. It replaces
+   * `initialScrollIndex`, and the list uses it only for its first layout. iOS and Android only.
+   */
+  initialScrollAtEnd?: boolean;
+  /**
    * Distance to render ahead of the visible rect, in screen heights, above and below. Default: 1.
    * While the user scrolls, the list renders 1.5 times this distance ahead and half of it behind,
    * and more ahead when the list scrolls fast.
@@ -249,6 +255,7 @@ type NativeListProps = ViewProps &
     estimatedItemSize?: number;
     prerenderRatio?: number;
     initialScrollIndex?: number;
+    initialScrollAtEnd?: boolean;
     showsVerticalScrollIndicator?: boolean;
     stickyHeaderIndices?: readonly number[];
     // [id, index, count]: `count` items were inserted at `index`. The id changes for each insert.
@@ -524,6 +531,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     estimatedItemSize = 50,
     initialNumToRender = 10,
     initialScrollIndex,
+    initialScrollAtEnd = false,
     prerenderRatio,
     showsVerticalScrollIndicator,
     stickyHeaderIndices,
@@ -616,11 +624,17 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
   );
   const layoutRef = useRef(layout);
 
+  // The first rendered range: the last cells with `initialScrollAtEnd`, so that the list does not
+  // render the top of the data first.
   const [range, setRange] = useState<RenderRange>(() =>
     initialRange(
       layout.count,
       initialNumToRender,
-      initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
+      initialScrollAtEnd
+        ? layout.count - 1
+        : initialScrollIndex != null
+          ? initialScrollIndex + layout.header
+          : undefined
     )
   );
 
@@ -979,6 +993,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
       initialScrollIndex={
         initialScrollIndex != null ? initialScrollIndex + layout.header : undefined
       }
+      initialScrollAtEnd={initialScrollAtEnd}
       itemCount={itemCount}
       itemsInserted={insert}
       onEndReached={onEndReached != null ? handleEndReached : undefined}

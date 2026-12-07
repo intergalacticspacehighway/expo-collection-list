@@ -113,6 +113,8 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   private var initialScrollIndex = -1
   private var didApplyInitialScrollIndex = false
+  // The `initialScrollAtEnd` prop. It replaces `initialScrollIndex`.
+  private var initialScrollAtEnd = false
   // The `initialScrollOffset` prop in pixels, or -1.
   private var initialScrollOffset = -1f
   // Whether the list sent `onListLoad`: the first items on the screen are mounted.
@@ -265,8 +267,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
     initialScrollIndex = index
   }
 
+  fun setInitialScrollAtEnd(atEnd: Boolean) {
+    // Used only for the first layout, as `initialScrollIndex`.
+    initialScrollAtEnd = atEnd
+  }
+
   /**
-   * Goes to `initialScrollIndex` before the first layout that has items. Props can arrive in any
+   * Goes to `initialScrollIndex` (or the end, with `initialScrollAtEnd`) before the first layout
+   * that has items. Props can arrive in any
    * order, so this runs at layout time, after all of them. The item is the scroll target, so the
    * list stays at it while measured heights replace the estimates.
    */
@@ -275,6 +283,14 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       return
     }
     didApplyInitialScrollIndex = true
+    if (initialScrollAtEnd) {
+      // The bottom of the last cell at the bottom of the list: the end of the content, also when the
+      // last item is taller than the list.
+      val last = itemCount - 1
+      setScrollTarget(last, 1f, 0f)
+      layoutManager.scrollToPositionWithOffset(last, targetOffset(last))
+      return
+    }
     if (initialScrollIndex < 0) {
       if (initialScrollOffset >= 0) {
         scrollToOffsetWithoutAnimation(initialScrollOffset.toLong())

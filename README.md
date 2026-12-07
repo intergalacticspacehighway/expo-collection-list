@@ -49,7 +49,8 @@ listRef.current?.scrollToIndex({ index: 0 });
 | `keyExtractor` | `item.key`, `item.id`, then the index | Stable keys are needed for pagination at the start. |
 | `estimatedItemSize` | `50` | Height of items that are not measured yet. |
 | `initialNumToRender` | `10` | Items in the first render. |
-| `initialScrollIndex` | | Item at the top when the list first shows. For a chat, use `data.length - 1`. |
+| `initialScrollIndex` | | Item at the top when the list first shows. |
+| `initialScrollAtEnd` | `false` | Opens at the end of the content, as a chat does, also when the last item is taller than the list. Replaces `initialScrollIndex`. |
 | `prerenderRatio` | `1` | How far to render above and below the screen, in screen heights. |
 | `stickyHeaderIndices` | | Items that stick to the top, as in `ScrollView`. Give them an opaque background. |
 | `ItemSeparatorComponent` | | Rendered between items. Gets `leadingItem`. |
@@ -100,7 +101,7 @@ const onScroll = useAnimatedScrollHandler((event) => {
   data={messages}
   keyExtractor={(message) => message.id}
   renderItem={renderItem}
-  initialScrollIndex={messages.length - 1}
+  initialScrollAtEnd
   onStartReached={loadOlderMessages}
   onEndReached={loadNewerMessages}
   autoscrollToEndThreshold={100}

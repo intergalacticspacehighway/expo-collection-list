@@ -43,6 +43,9 @@ public class ExpoCollectionListModule: Module {
       Prop("initialScrollIndex") { (view: CollectionListView, index: Int?) in
         view.controller.setInitialScrollIndex(index ?? -1)
       }
+      Prop("initialScrollAtEnd") { (view: CollectionListView, atEnd: Bool?) in
+        view.controller.setInitialScrollAtEnd(atEnd ?? false)
+      }
 
       Prop("stickyHeaderIndices") { (view: CollectionListView, indices: [Int]?) in
         view.controller.setStickyHeaderIndices((indices ?? []).map { NSNumber(value: $0) })

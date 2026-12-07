@@ -98,11 +98,34 @@ function createSentMessage(previous: ChatItem | undefined): Message {
 
 const CHAT_INSET = { bottom: 120 };
 
+/** A reply taller than the screen, as the last message. Its time is "late". */
+function createLongReply(): Message {
+  return {
+    type: 'message',
+    id: 'long-reply',
+    text: Array.from({ length: 80 }, (_, line) => `Line ${line + 1} of a long reply.`).join('\n'),
+    outgoing: false,
+    sender: 'Ben',
+    senderColor: '#1F7AEC',
+    time: 'late',
+    status: 'read',
+    firstInGroup: true,
+    emojiOnly: false,
+  };
+}
+
 export function ChatExample({ onBack }: { onBack: () => void }) {
   const [data, setData] = useState(() => createChat(MESSAGE_COUNT));
   const listRef = useRef<CollectionListMethods>(null);
   // iOS only: a bottom inset, as a keyboard or a composer that floats over the list would add.
   const [inset, setInset] = useState(false);
+  // The Long button adds a reply taller than the screen at the end, and opens the chat again.
+  const [longLast, setLongLast] = useState(false);
+  const toggleLongLast = useCallback(() => {
+    const next = !longLast;
+    setLongLast(next);
+    setData(next ? [...createChat(MESSAGE_COUNT), createLongReply()] : createChat(MESSAGE_COUNT));
+  }, [longLast]);
 
   const scrollToLatest = useCallback((animated: boolean) => {
     listRef.current?.scrollToEnd({ animated });
@@ -156,18 +179,26 @@ export function ChatExample({ onBack }: { onBack: () => void }) {
             testID="toggle-inset">
             <Text style={styles.headerButtonText}>{inset ? 'No inset' : 'Inset'}</Text>
           </Pressable>
+          <Pressable
+            onPress={toggleLongLast}
+            hitSlop={8}
+            style={styles.headerButton}
+            testID="toggle-long">
+            <Text style={styles.headerButtonText}>{longLast ? 'Short' : 'Long'}</Text>
+          </Pressable>
         </View>
       </SafeAreaView>
 
       <CollectionList
+        key={longLast ? 'long' : 'short'}
         ref={listRef}
         data={data}
         keyExtractor={(item) => item.id}
         renderItem={renderItem}
         estimatedItemSize={60}
         initialNumToRender={20}
-        // A chat opens at the newest message. The list is not inverted, so it starts at the end.
-        initialScrollIndex={data.length - 1}
+        // A chat opens at the end of the newest message. The list is not inverted.
+        initialScrollAtEnd
         autoscrollToEndThreshold={100}
         contentInset={inset ? CHAT_INSET : undefined}
         style={styles.list}

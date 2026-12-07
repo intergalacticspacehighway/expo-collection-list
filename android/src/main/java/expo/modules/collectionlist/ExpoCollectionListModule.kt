@@ -49,6 +49,9 @@ class ExpoCollectionListModule : Module() {
       Prop("initialScrollIndex") { view: CollectionListView, index: Int? ->
         view.setInitialScrollIndex(index ?: -1)
       }
+      Prop("initialScrollAtEnd") { view: CollectionListView, atEnd: Boolean? ->
+        view.setInitialScrollAtEnd(atEnd ?: false)
+      }
 
       Prop("stickyHeaderIndices") { view: CollectionListView, indices: List<Int>? ->
         view.setStickyHeaderIndices(indices ?: emptyList())

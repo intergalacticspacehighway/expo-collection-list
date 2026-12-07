@@ -47,6 +47,26 @@ test('Chat opens at the newest message', async ({ app, device, screen }) => {
   expectBubblesInOrder(bubbles, list);
 });
 
+test('Chat opens at the end of a last message that is taller than the list', async ({
+  app,
+  screen,
+}) => {
+  await app.open();
+  await openExample(screen, 'chat');
+  // The list mounts again, with a reply of 80 lines at the end.
+  await screen.getByTestId('toggle-long').tap();
+  await expect(screen.getByText('Short')).toBeVisible();
+
+  // The time of the reply is at its bottom. It is at the bottom of the list, not below the screen.
+  const time = screen.getByText('late');
+  await expect(time).toBeVisible();
+  const list = await boxOf(screen.getByTestId('list'));
+  const box = await boxOf(time);
+  const gap = list.y + list.height - (box.y + box.height);
+  expect(gap).toBeGreaterThanOrEqual(-tolerance(list));
+  expect(gap).toBeLessThan(tolerance(list) * 6);
+});
+
 test('Chat bubbles do not overlap while the list scrolls', async ({ app, device, screen }) => {
   await app.open();
   await openExample(screen, 'chat');

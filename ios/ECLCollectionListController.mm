@@ -495,6 +495,8 @@ struct PublishedOrigin {
   // The `initialScrollIndex` prop, or -1, and whether the list went to it.
   NSInteger _initialScrollIndex;
   BOOL _didApplyInitialScrollIndex;
+  // The `initialScrollAtEnd` prop. It replaces `initialScrollIndex`.
+  BOOL _initialScrollAtEnd;
   // The `initialScrollOffset` prop, or NaN.
   CGFloat _initialScrollOffset;
   // Whether the list sent `onLoad`: the first items on the screen are mounted.
@@ -651,6 +653,12 @@ struct PublishedOrigin {
 {
   // As in a `FlatList`, the list uses the value only for its first layout.
   _initialScrollIndex = initialScrollIndex;
+}
+
+- (void)setInitialScrollAtEnd:(BOOL)initialScrollAtEnd
+{
+  // Used only for the first layout, as `initialScrollIndex`.
+  _initialScrollAtEnd = initialScrollAtEnd;
 }
 
 - (void)setScrollEventsEnabled:(BOOL)scrollEventsEnabled
@@ -1064,7 +1072,8 @@ struct PublishedOrigin {
 }
 
 /*
- * Goes to `initialScrollIndex` in the first layout that has items and a size,
+ * Goes to `initialScrollIndex` (or the end, with `initialScrollAtEnd`) in the
+ * first layout that has items and a size,
  * before the first frame shows. The item is the scroll target, so the list
  * stays at it while measured heights replace the estimates.
  */
@@ -1074,6 +1083,13 @@ struct PublishedOrigin {
     return;
   }
   _didApplyInitialScrollIndex = YES;
+  if (_initialScrollAtEnd) {
+    // The bottom of the last cell at the bottom of the visible rect: the end of the content, also
+    // when the last item is taller than the list.
+    [self _setScrollTarget:_itemCount - 1 viewPosition:1 viewOffset:0];
+    _needsLayoutUpdate = YES;
+    return;
+  }
   if (_initialScrollIndex < 0) {
     if (!std::isnan(_initialScrollOffset)) {
       _collectionView.contentOffset = CGPointMake(
