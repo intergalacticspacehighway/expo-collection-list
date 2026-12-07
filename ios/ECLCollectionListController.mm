@@ -477,6 +477,8 @@ struct PublishedOrigin {
   // Scroll events, as in a React Native `ScrollView`.
   NSTimeInterval _scrollEventThrottle;
   NSTimeInterval _lastScrollEventTime;
+  BOOL _scrollEventsEnabled;
+  BOOL _sentScrollEventInDrag;
   BOOL _isUserTriggeredScrolling;
 
   // `onEndReached` and `onStartReached`: the threshold in visible lengths (or
@@ -536,6 +538,7 @@ struct PublishedOrigin {
     _resizedCells = [NSMutableSet new];
     _estimatedItemSize = 50;
     _prerenderRatio = 1;
+    _scrollEventsEnabled = YES;
     _initialScrollIndex = -1;
     _endThreshold = -1;
     _startThreshold = -1;
@@ -615,6 +618,11 @@ struct PublishedOrigin {
 {
   // As in a `FlatList`, the list uses the value only for its first layout.
   _initialScrollIndex = initialScrollIndex;
+}
+
+- (void)setScrollEventsEnabled:(BOOL)scrollEventsEnabled
+{
+  _scrollEventsEnabled = scrollEventsEnabled;
 }
 
 - (void)setScrollEventThrottle:(double)scrollEventThrottle
@@ -1381,6 +1389,14 @@ struct PublishedOrigin {
 {
   [self _updateRenderRange];
   [self _updateEdgesAndViewability];
+  if (!_scrollEventsEnabled) {
+    // The responder system needs the first scroll event of a drag to cancel a press.
+    if (_isUserTriggeredScrolling && !_sentScrollEventInDrag) {
+      _sentScrollEventInDrag = YES;
+      [self _dispatchScrollEvent:ECLScrollEventType::Scroll];
+    }
+    return;
+  }
   NSTimeInterval now = CACurrentMediaTime();
   if (_lastScrollEventTime == 0 || now - _lastScrollEventTime > _scrollEventThrottle) {
     _lastScrollEventTime = now;
@@ -1393,6 +1409,7 @@ struct PublishedOrigin {
   _scrollTargetIndex = -1;
   _animatedTargetIndex = -1;
   _lastScrollEventTime = 0;
+  _sentScrollEventInDrag = NO;
   [self _dispatchScrollEvent:ECLScrollEventType::BeginDrag];
   _isUserTriggeredScrolling = YES;
 }

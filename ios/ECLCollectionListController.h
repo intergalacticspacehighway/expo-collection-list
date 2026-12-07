@@ -56,6 +56,9 @@ NS_ASSUME_NONNULL_BEGIN
 // The minimum time between two `onScroll` events, in milliseconds, as in a
 // React Native `ScrollView`.
 - (void)setScrollEventThrottle:(double)scrollEventThrottle NS_SWIFT_NAME(setScrollEventThrottle(_:));
+// Whether JavaScript has an `onScroll`. Without one, the list sends only the
+// first scroll event of each drag, which the responder system needs.
+- (void)setScrollEventsEnabled:(BOOL)scrollEventsEnabled NS_SWIFT_NAME(setScrollEventsEnabled(_:));
 // Distances from the end and the start, in visible lengths, at which the list
 // sends `onEndReached` and `onStartReached`, or -1 for no event.
 - (void)setOnEndReachedThreshold:(CGFloat)threshold NS_SWIFT_NAME(setOnEndReachedThreshold(_:));

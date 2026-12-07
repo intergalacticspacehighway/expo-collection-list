@@ -100,6 +100,10 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   // Scroll events, as in a React Native `ScrollView`.
   private var scrollEventThrottle = 0
+  // Whether JavaScript has an `onScroll`. Without one, only the first scroll event of each drag is
+  // sent: the responder system needs it, and other events cost time on the UI and JS threads.
+  internal var scrollEventsEnabled = true
+  private var sentScrollEventInDrag = false
   private var lastScrollEventTime = 0L
   private var lastScrollEventOffset = 0
   private var flingVelocityX = 0f
@@ -932,6 +936,7 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
       flingVelocityX = 0f
       flingVelocityY = 0f
       lastScrollEventTime = 0L
+      sentScrollEventInDrag = false
       dispatchScrollEvent(ScrollEventType.BEGIN_DRAG)
       return
     }
@@ -957,6 +962,12 @@ class CollectionListView(context: Context, appContext: AppContext) : ExpoView(co
 
   /** Sends `onScroll`, at most once in each `scrollEventThrottle` milliseconds. */
   private fun dispatchScrollEvent() {
+    if (!scrollEventsEnabled) {
+      if (scrollState != RecyclerView.SCROLL_STATE_DRAGGING || sentScrollEventInDrag) {
+        return
+      }
+      sentScrollEventInDrag = true
+    }
     val now = System.currentTimeMillis()
     if (lastScrollEventTime != 0L && scrollEventThrottle >= max(17L, now - lastScrollEventTime)) {
       return

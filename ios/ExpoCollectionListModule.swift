@@ -35,6 +35,10 @@ public class ExpoCollectionListModule: Module {
         view.controller.setScrollEventThrottle(throttle ?? 0)
       }
 
+      Prop("scrollEventsEnabled") { (view: CollectionListView, enabled: Bool?) in
+        view.controller.setScrollEventsEnabled(enabled ?? true)
+      }
+
       Prop("initialScrollIndex") { (view: CollectionListView, index: Int?) in
         view.controller.setInitialScrollIndex(index ?? -1)
       }

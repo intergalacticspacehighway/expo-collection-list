@@ -200,6 +200,9 @@ type NativeListProps = ViewProps &
     viewabilityThreshold?: number;
     viewabilityAreaMode?: boolean;
     autoscrollToEndThreshold?: number;
+    // Without an `onScroll`, native sends only the first scroll event of each drag, which the
+    // responder system needs.
+    scrollEventsEnabled?: boolean;
     onRenderRangeChange: (event: RenderRangeChangeEvent) => void;
     onEndReached?: (event: EdgeReachedEvent) => void;
     onStartReached?: (event: EdgeReachedEvent) => void;
@@ -797,6 +800,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
         onEndReached != null ? (onEndReachedThreshold ?? DEFAULT_EDGE_THRESHOLD) : -1
       }
       onRenderRangeChange={handleRenderRangeChange}
+      scrollEventsEnabled={onScroll != null}
       onStartReached={onStartReached != null ? handleStartReached : undefined}
       onStartReachedThreshold={
         onStartReached != null ? (onStartReachedThreshold ?? DEFAULT_EDGE_THRESHOLD) : -1
