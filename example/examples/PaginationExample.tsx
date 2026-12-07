@@ -123,6 +123,10 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
     setTimeout(() => {
       loading.current.start = false;
       setRows((prev) => {
+        // The rows can be cleared while the page loads.
+        if (prev.length === 0) {
+          return prev;
+        }
         const first = prev[0].id;
         return [...createRows(Math.max(FIRST_ID, first - PAGE_SIZE), first - 1), ...prev];
       });
@@ -138,6 +142,9 @@ export function PaginationExample({ onBack }: { onBack: () => void }) {
     setTimeout(() => {
       loading.current.end = false;
       setRows((prev) => {
+        if (prev.length === 0) {
+          return prev;
+        }
         const last = prev[prev.length - 1].id;
         return [...prev, ...createRows(last + 1, Math.min(LAST_ID, last + PAGE_SIZE))];
       });
