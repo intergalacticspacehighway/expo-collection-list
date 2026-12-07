@@ -111,6 +111,16 @@ export type CollectionListProps<T> = {
   prerenderRatio?: number;
   showsVerticalScrollIndicator?: boolean;
   /**
+   * Reuses the React elements and native views of items that leave the rendered range for the items
+   * that enter it. A reused item renders again with the new `item` and `index`, so the list creates
+   * far fewer views while it scrolls. Use it only when items keep no state of their own: state,
+   * refs and effects stay with the reused view, not with the data item. Off by default.
+   *
+   * On iOS it removes most dropped frames while the list scrolls fast. On Android it saves about as
+   * much work as it adds: Android content capture processes the reused views again.
+   */
+  recycleItems?: boolean;
+  /**
    * Indices of the items that stick to the top of the list when the list scrolls past them, as in
    * a `ScrollView`. The next sticky item pushes the current one up.
    */
@@ -408,6 +418,33 @@ function countPrepended<T>(
   return 0;
 }
 
+/**
+ * Gives each live item key a slot: the slot it had, or a slot that an item that is no longer live
+ * had, or a new one. Returns the slot of a key.
+ */
+function assignSlots(
+  slots: { byKey: Map<string, number>; count: number },
+  live: Set<string>
+): (key: string) => number {
+  const free: number[] = [];
+  for (const [key, slot] of slots.byKey) {
+    if (!live.has(key)) {
+      free.push(slot);
+      slots.byKey.delete(key);
+    }
+  }
+  // The lowest free slots first, so that the slots stay few.
+  free.sort((a, b) => b - a);
+  return (key: string) => {
+    let slot = slots.byKey.get(key);
+    if (slot == null) {
+      slot = free.pop() ?? slots.count++;
+      slots.byKey.set(key, slot);
+    }
+    return slot;
+  };
+}
+
 const NO_INSERT: readonly number[] = [0, 0, 0];
 const DEFAULT_EDGE_THRESHOLD = 2;
 
@@ -436,6 +473,7 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     initialScrollIndex,
     prerenderRatio,
     showsVerticalScrollIndicator,
+    recycleItems,
     stickyHeaderIndices,
     ItemSeparatorComponent,
     autoscrollToEndThreshold,
@@ -464,6 +502,13 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
   const responderProps = useScrollResponder();
   const flatListRef = useRef<FlatList<T>>(null);
   const getKey: (item: T, index: number) => string = keyExtractor ?? defaultKeyExtractor;
+  // With `recycleItems`: the React key (slot) of each rendered item, by item key. The same object
+  // for each render. A render that React discards can change it, but each slot still has at most
+  // one key, so the worst case is that an item takes a new slot and mounts again.
+  const [slots] = useState<{ byKey: Map<string, number>; count: number }>(() => ({
+    byKey: new Map(),
+    count: 0,
+  }));
 
   const layout = cellLayout(
     data.length,
@@ -736,6 +781,15 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
   const last = Math.min(range.last, itemCount - 1);
 
   const cells: React.ReactNode[] = [];
+  // With `recycleItems`, an item that enters the range takes the slot of an item that left it, and
+  // the slot is its React key. The items go after the other cells in slot order: native places
+  // items by index, and in slot order React never moves a child (Fabric would remove its view and
+  // add it again).
+  let slotOf: ((key: string) => number) | null = null;
+  const slotCells: { slot: number; node: React.ReactNode }[] = [];
+  if (recycleItems && !layout.empty) {
+    slotOf = assignSlots(slots, liveItemKeys());
+  }
   const pushCell = (cellIndex: number) => {
     if (cellIndex < layout.header) {
       cells.push(
@@ -766,18 +820,43 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
     } else {
       const index = cellIndex - layout.header;
       const item = data[index];
-      cells.push(
+      const key = getKey(item, index);
+      const slot = slotOf != null ? slotOf(key) : -1;
+      const node = (
         <CollectionListItem
           cellIndex={cellIndex}
           index={index}
           item={item}
-          key={getKey(item, index)}
+          key={slot >= 0 ? `__collection_list_slot_${slot}__` : key}
           renderItem={renderItem}
           Separator={index < layout.dataCount - 1 ? Separator : null}
         />
       );
+      if (slot >= 0) {
+        slotCells.push({ slot, node });
+      } else {
+        cells.push(node);
+      }
     }
   };
+  // The keys of the items that this render shows, for `recycleItems`.
+  function liveItemKeys(): Set<string> {
+    const keys = new Set<string>();
+    const addKey = (cellIndex: number) => {
+      if (cellIndex >= layout.header && cellIndex !== layout.footerIndex && cellIndex < itemCount) {
+        const index = cellIndex - layout.header;
+        keys.add(getKey(data[index], index));
+      }
+    };
+    const above = cellStickyIndices != null ? largestBelow(cellStickyIndices, first) : -1;
+    if (above >= 0) {
+      addKey(above);
+    }
+    for (let cellIndex = first; cellIndex <= last; cellIndex++) {
+      addKey(cellIndex);
+    }
+    return keys;
+  }
   // The sticky item above the rendered range can be pinned to the top of the list, so it is also
   // rendered. Native ignores it when it decides which items to request.
   const stickyAbove = cellStickyIndices != null ? largestBelow(cellStickyIndices, first) : -1;
@@ -786,6 +865,12 @@ export default function CollectionList<T>(props: CollectionListProps<T>) {
   }
   for (let cellIndex = first; cellIndex <= last; cellIndex++) {
     pushCell(cellIndex);
+  }
+  if (slotCells.length > 0) {
+    slotCells.sort((a, b) => a.slot - b.slot);
+    for (const { node } of slotCells) {
+      cells.push(node);
+    }
   }
 
   const viewabilityPercent =
